@@ -337,7 +337,7 @@ internal static unsafe class Container
 
     // ------------------------------------------------------------------ 映射规则
 
-    /// <summary>Maps a Z: path to an archive key, trying the exact path before the JDK prefix.</summary>
+    /// <summary>Maps a virtual relative path to an archive key, trying it before the JDK prefix.</summary>
     public static bool TryMapKey(string rest, out string key, out bool isDir)
     {
         key = "";
@@ -404,19 +404,13 @@ internal static unsafe class Container
             throw new InvalidOperationException("Cannot materialize runtime files without an active container");
         }
 
-        string normalizedPath = virtualJvmPath.Replace('/', '\\');
-        if (normalizedPath.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+        string? virtualRelativePath = Program.VirtualRelativePath(virtualJvmPath.Replace('/', '\\'));
+        if (virtualRelativePath is null)
         {
-            normalizedPath = normalizedPath[4..];
-        }
-        if (normalizedPath.Length < 3 || (normalizedPath[0] != 'Z' && normalizedPath[0] != 'z')
-            || normalizedPath[1] != ':' || normalizedPath[2] != '\\')
-        {
-            throw new ArgumentException($"Runtime JVM path must be under the virtual Z: drive: {virtualJvmPath}", nameof(virtualJvmPath));
+            throw new ArgumentException($"Runtime JVM path must be under the virtual root {Program.RUNTIME_PATH}: {virtualJvmPath}", nameof(virtualJvmPath));
         }
 
-        string rest = normalizedPath[3..].Replace('\\', '/');
+        string rest = virtualRelativePath.Replace('\\', '/');
         if (!TryMapKey(rest, out string jvmKey, out bool isDirectory) || isDirectory
             || !jvmKey.EndsWith("bin/server/jvm.dll", StringComparison.OrdinalIgnoreCase))
         {

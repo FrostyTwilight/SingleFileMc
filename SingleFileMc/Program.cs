@@ -13,19 +13,37 @@ namespace SingleFileMc;
 /// </summary>
 internal static class Program
 {
-    internal const string LIBRARIES_PATH = @"Z:\mc.jar;Z:\";
-    internal const string RUNTIME_PATH = @"Z:\";
+    // Change this absolute DOS path to relocate the virtual filesystem (for example, C:\test).
+    private const string VirtualRootSetting = @"mc";
+    internal static readonly string LIBRARIES_PATH = "Z:\\;Z:\\mc.jar";
+    internal static readonly string RUNTIME_PATH = NormalizeVirtualRoot(VirtualRootSetting);
     internal static readonly string GAME_DIRECTORY = AppContext.BaseDirectory;
     internal static string RuntimeHomeDirectory { get; private set; } = "";
     internal static string RuntimeDllDirectory { get; private set; } = "";
 
-    /// <summary>jvm.dll 是否从容器加载 (假 SEC_IMAGE, Z: 路径)。false = 磁盘真实 JDK。
+    /// <summary>jvm.dll 是否从容器加载 (假 SEC_IMAGE, 虚拟根路径)。false = 磁盘真实 JDK。
     /// McLaunch 据此决定是否显式 -Djava.home。</summary>
     public static bool JvmFromContainer;
 
     /// <summary>PHASE11-AOT: NativeAOT 进程标志。AOT 下无 JIT —— 所有 JIT 预热
     /// (PrepareMethod 反射预热 / GetMethod) 无意义且触发 AOT 反射告警, 统一跳过。</summary>
     public static bool IsAot => !RuntimeFeature.IsDynamicCodeSupported;
+
+    private static string NormalizeVirtualRoot(string value)
+    {
+        string full = Path.GetFullPath(value);
+        return Path.EndsInDirectorySeparator(full) ? full : full + Path.DirectorySeparatorChar;
+    }
+
+    internal static string? VirtualRelativePath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) { return null; }
+        if (path.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase) || path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) { path = path[4..]; }
+        string root = RUNTIME_PATH;
+        if (path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { return path[root.Length..].TrimEnd('\\'); }
+        string withoutTrailingSeparator = Path.TrimEndingDirectorySeparator(root);
+        return path.Equals(withoutTrailingSeparator, StringComparison.OrdinalIgnoreCase) ? "" : null;
+    }
 
     private static int Main(string[] args)
     {
@@ -70,7 +88,7 @@ internal static class Program
         FakeFileSystem.Init();
         Logger.Info("Filesystem hooks installed");
 
-        Logger.Info("Starting JVM through JNI with virtual Z: classpath");
+        Logger.Info("Starting JVM through JNI with virtual root {0}", RUNTIME_PATH);
 
         //string jvmLoadPath = realJvm;
         //if (Container.Active)
@@ -104,7 +122,7 @@ internal static class Program
         //    RuntimeDllDirectory = Path.Combine(RuntimeHomeDirectory, "bin");
         //}
         string jvmLoadPath = realJvm;
-        JvmFromContainer = Container.Active && realJvm.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase);
+        JvmFromContainer = Container.Active && VirtualRelativePath(realJvm) is not null;
         RuntimeHomeDirectory = JvmFromContainer
             ? RUNTIME_PATH
             : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(realJvm)!, "..", ".."));
@@ -193,24 +211,26 @@ internal static class Program
     private static bool PrepareVirtualJna()
     {
         const string resource = "com/sun/jna/win32-x86-64/jnidispatch.dll";
-        const string virtualDll = @"Z:\cache\natives\jnidispatch.dll";
+        string virtualDll = Path.Combine(RUNTIME_PATH, "cache", "natives", "jnidispatch.dll");
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
             Logger.Warn("[jna] In-memory dispatch staging is unavailable for architecture {0}; JNA retains its normal loading behavior", RuntimeInformation.ProcessArchitecture);
             return false;
         }
 
-        string? jarPath = FakeFileSystem.ToRealPath(@"Z:\mc.jar");
+        string virtualJar = Path.Combine(RUNTIME_PATH, "mc.jar");
+        string? jarPath = FakeFileSystem.ToRealPath(virtualJar);
         if (jarPath is null)
         {
-            Logger.Warn("[jna] Z:\\mc.jar was not found; JNA retains its normal loading behavior, including possible temporary files");
+            Logger.Warn("[jna] {0} was not found; JNA retains its normal loading behavior, including possible temporary files", virtualJar);
             return false;
         }
 
         try
         {
-            using Stream jarStream = Container.Active && jarPath.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase)
-                ? new MemoryStream(Container.ReadAllBytes(Container.TryMapKey(jarPath[3..], out string key, out bool isDir) && !isDir
+            string? jarRelativePath = VirtualRelativePath(jarPath);
+            using Stream jarStream = Container.Active && jarRelativePath is not null
+                ? new MemoryStream(Container.ReadAllBytes(Container.TryMapKey(jarRelativePath, out string key, out bool isDir) && !isDir
                     ? key : throw new FileNotFoundException("Game JAR is absent from the container", jarPath)), writable: false)
                 : File.OpenRead(jarPath);
             using var jar = new ZipArchive(jarStream, ZipArchiveMode.Read);
@@ -245,9 +265,10 @@ internal static class Program
         try
         {
             byte[] image;
-            if (Container.Active && jvmPath.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase))
+            string? relativePath = VirtualRelativePath(jvmPath);
+            if (Container.Active && relativePath is not null)
             {
-                if (!Container.TryMapKey(jvmPath[3..], out string key, out bool isDir) || isDir)
+                if (!Container.TryMapKey(relativePath, out string key, out bool isDir) || isDir)
                 {
                     Logger.Error("JVM dependency check: container image not found: {0}", jvmPath);
                     return;
@@ -324,7 +345,7 @@ internal static class Program
 
     private static string DescribeDllCandidate(string path)
     {
-        string? resolved = path.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase)
+        string? resolved = VirtualRelativePath(path) is not null
             ? FakeFileSystem.ToRealPath(path)
             : (File.Exists(path) ? path : null);
         return resolved is null ? $"{path} (missing)" : $"{resolved} (found)";
@@ -358,7 +379,7 @@ internal static class Program
         }
         // Compile exception, path-mapping, and logging paths now to avoid JIT on hooked stacks.
         _ = FakeFileSystem.ToRealPath(Path.Combine(RUNTIME_PATH, "bin", "java.dll"));
-        Logger.Debug("Z: path mapping branches warmed");
+        Logger.Debug("Virtual path mapping branches warmed");
         // Complete pending finalization before hooks are active.
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -495,10 +516,11 @@ internal static class JniPlumbing
         var opts = new List<string> { "-Djava.class.path=" + classpath, "-Djava.home=" + javaHome, "-Djna.debug_load.jna=true" };
         if (virtualJna)
         {
-            opts.Add("-Djna.boot.library.path=Z:\\cache\\natives");
+            string jnaDirectory = Path.Combine(Program.RUNTIME_PATH, "cache", "natives");
+            opts.Add("-Djna.boot.library.path=" + jnaDirectory);
             opts.Add("-Djna.nosys=true");
             opts.Add("-Djna.nounpack=true");
-            Logger.Info("[jna] JNA boot path=Z:\\cache\\natives; system dispatch search and classpath extraction disabled");
+            Logger.Info("[jna] JNA boot path={0}; system dispatch search and classpath extraction disabled", jnaDirectory);
         }
         int n = opts.Count;
         IntPtr optMem = Marshal.AllocHGlobal(n * Marshal.SizeOf<JavaVMOption>());

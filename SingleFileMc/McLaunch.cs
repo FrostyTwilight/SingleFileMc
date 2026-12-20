@@ -31,8 +31,10 @@ internal static class McLaunch
 
     private static void PrepareMethod(Type type, string name)
     {
+#pragma warning disable IL2070 // 'this' argument does not satisfy 'DynamicallyAccessedMembersAttribute' in call to target method. The parameter of method does not have matching annotations.
         MethodInfo method = type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-            ?? throw new InvalidOperationException($"Warmup method not found: {type.Name}.{name}");
+                            ?? throw new InvalidOperationException($"Warmup method not found: {type.Name}.{name}");
+#pragma warning restore IL2070 // 'this' argument does not satisfy 'DynamicallyAccessedMembersAttribute' in call to target method. The parameter of method does not have matching annotations.
         RuntimeHelpers.PrepareMethod(method.MethodHandle);
     }
 

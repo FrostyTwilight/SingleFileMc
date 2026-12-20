@@ -376,6 +376,12 @@ internal static partial class FakeFileSystem
     [LibraryImport("__Internal", EntryPoint = "SetCallbacks")]
     private static unsafe partial int NativeSetCallbacksAot(SfmcBindings* bindings);
 
+    [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcSetVirtualRoot", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SetVirtualRootShared(string root);
+
+    [LibraryImport("__Internal", EntryPoint = "SfmcSetVirtualRoot", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SetVirtualRootAot(string root);
+
     [LibraryImport("sfmc_hooks_shared", EntryPoint = "IsSuppressHooks")]
     private static partial int NativeIsSuppressHooksShared();
 
@@ -477,6 +483,10 @@ internal static partial class FakeFileSystem
         {
             Log("NativeAOT: statically linked sfmc_hooks_static.lib; using __Internal symbols");
         }
+
+        int rootResult = NativeAot ? SetVirtualRootAot(Program.RUNTIME_PATH) : SetVirtualRootShared(Program.RUNTIME_PATH);
+        if (rootResult != 0) { throw new InvalidOperationException($"Failed to configure native virtual root: {Program.RUNTIME_PATH}"); }
+        Log($"init: virtual root configured as '{Program.RUNTIME_PATH}'");
 
         SfmcBindings b = default;
 
@@ -696,7 +706,7 @@ if (Container.Active || nativesHit)
     }
     finally { _suppressHooks++; }
 }
-                if (VerboseHooks) { Log($"[CreateFileW] Z: direct open (bypass) '{s}' rest='{rest}' mapHit={mapHit}"
+                if (VerboseHooks) { Log($"[CreateFileW] virtual path direct open (bypass) '{s}' rest='{rest}' mapHit={mapHit}"
                     + (mapHit ? $" key='{key}' isDir={isDir}" : "")
                     + $" access=0x{dwDesiredAccess:X} flags=0x{dwFlagsAndAttributes:X} disp={dwCreationDisposition}"); }
             }
@@ -782,9 +792,9 @@ if (Container.Active || nativesHit)
         Log($"[NtWriteFile] FAKE 0x{h:X} READ-ONLY handle denied ({s})");
         Log($"[NtLockFile] FAKE 0x{h:X} granted ({s})");
         Log($"[NtUnlockFile] FAKE 0x{h:X} released ({s})");
-        Log($"[NtCreateFile] FAKE VFILE 0x{h:X} '{s}' -> 'Z:\\{s}' ({n} B, mode={s})");
-        Log($"[NtCreateFile] FAKE VDIR handle=0x{h:X} '{s}' -> 'Z:\\{s}'");
-        Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (write open while readers) '{s}' -> 'Z:\\{s}'");
+        Log($"[NtCreateFile] FAKE VFILE 0x{h:X} '{s}' -> '{Program.RUNTIME_PATH}{s}' ({n} B, mode={s})");
+        Log($"[NtCreateFile] FAKE VDIR handle=0x{h:X} '{s}' -> '{Program.RUNTIME_PATH}{s}'");
+        Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (write open while readers) '{s}' -> '{Program.RUNTIME_PATH}{s}'");
         // 目录。存在 + 文件。现在运行在属性 / 创建钩子中
         //bool wdir = Directory.Exists(@"C:\Windows");
         //bool wfile = File.Exists(@"C:\Windows\explorer.exe");
@@ -883,22 +893,17 @@ if (Container.Active || nativesHit)
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static string? StripZPrefix(string? name)
     {
-        if (string.IsNullOrEmpty(name)) { return null; }
-        string n = name;
-        if (n.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)) { n = n[4..]; }
-        else if (n.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) { n = n[4..]; }
-        if (n.Length < 3 || (n[0] != 'Z' && n[0] != 'z') || n[1] != ':') { return null; }
-        return n[2..].TrimStart('\\').TrimEnd('\\');
+        return Program.VirtualRelativePath(name);
     }
 
-    /// <summary>Z:\&lt;rest&gt; -> real path on disk (only if the real file OR directory exists).</summary>
+    /// <summary>Maps a virtual relative path to its container or disk backing.</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static string? TryMap(string rest)
     {
         if (Container.Active)
         {
-            if (rest.Length == 0) { return @"Z:\"; }
-            if (Container.TryMapKey(rest, out _, out _)) { return @"Z:\" + rest; }
+            if (rest.Length == 0) { return Program.RUNTIME_PATH; }
+            if (Container.TryMapKey(rest, out _, out _)) { return Program.RUNTIME_PATH + rest; }
         }
         string c1 = Path.Combine(JdkRoot, rest);
         if (File.Exists(c1) || Directory.Exists(c1)) { return c1; }
@@ -913,7 +918,7 @@ if (Container.Active || nativesHit)
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool IsContainerReal(string real)
     {
-        return Container.Active && !IsVirtualReal(real) && real.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase);
+        return Container.Active && !IsVirtualReal(real) && Program.VirtualRelativePath(real) is not null;
     }
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
@@ -921,12 +926,12 @@ if (Container.Active || nativesHit)
     {
         if (IsVirtualReal(real))
         {
-            string rest = real[3..];
+            string rest = Program.VirtualRelativePath(real)!;
             return VirtualDirs.ContainsKey(rest);
         }
         if (IsContainerReal(real))
         {
-            string rest = real[3..];
+            string rest = Program.VirtualRelativePath(real)!;
             if (rest.Length == 0) { return true; }
             return Container.TryMapKey(rest, out _, out bool isDir) && isDir;
         }
@@ -938,13 +943,13 @@ if (Container.Active || nativesHit)
     {
         if (IsVirtualReal(real))
         {
-            string rest = real[3..];
+            string rest = Program.VirtualRelativePath(real)!;
             if (VirtualFiles.TryGetValue(rest, out VirtualEntry? ve) && ve.Buf is { } vb) { return vb.Length; }
             return 0;
         }
         if (IsContainerReal(real))
         {
-            string rest = real[3..];
+            string rest = Program.VirtualRelativePath(real)!;
             if (Container.TryMapKey(rest, out string key, out bool isDir) && !isDir)
             {
                 return Container.GetLength(key);
@@ -1170,7 +1175,7 @@ if (Container.Active || nativesHit)
                 }
                 if (HasWriteAccess(desiredAccess))
                 {
-                    Log($"[NtCreateFile] Z: read-only area write access denied '{name}' access=0x{desiredAccess:X}");
+                    Log($"[NtCreateFile] virtual read-only area write access denied '{name}' access=0x{desiredAccess:X}");
                     ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
                     return STATUS_ACCESS_DENIED;
                 }
@@ -1202,7 +1207,7 @@ if (Container.Active || nativesHit)
                         }
                         return 0;
                     }
-                    if (VerboseHooks) { Log($"[NtCreateFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                    if (VerboseHooks) { Log($"[NtCreateFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                     ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
                     return STATUS_OBJECT_NAME_NOT_FOUND;
                 }
@@ -1210,7 +1215,7 @@ if (Container.Active || nativesHit)
                 {
                     Log($"[image-diag] NtCreateFile DLL missing '{name}' status=0x{STATUS_OBJECT_NAME_NOT_FOUND:X8}");
                 }
-                if (VerboseHooks) { Log($"[NtCreateFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                if (VerboseHooks) { Log($"[NtCreateFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
@@ -1249,7 +1254,7 @@ if (Container.Active || nativesHit)
                 }
                 if (HasWriteAccess(desiredAccess))
                 {
-                    Log($"[NtOpenFile] Z: read-only area write access denied '{name}' access=0x{desiredAccess:X}");
+                    Log($"[NtOpenFile] virtual read-only area write access denied '{name}' access=0x{desiredAccess:X}");
                     ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
                     return STATUS_ACCESS_DENIED;
                 }
@@ -1284,7 +1289,7 @@ if (Container.Active || nativesHit)
                 {
                     Log($"[image-diag] NtOpenFile DLL missing '{name}' status=0x{STATUS_OBJECT_NAME_NOT_FOUND:X8}");
                 }
-                if (VerboseHooks) { Log($"[NtOpenFile] Z: {(real is not null ? "directory" : "missing")} '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                if (VerboseHooks) { Log($"[NtOpenFile] virtual path {(real is not null ? "directory" : "missing")} '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
@@ -1487,8 +1492,9 @@ if (Container.Active || nativesHit)
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool IsVirtualReal(string real)
     {
-        return real.Equals(@"Z:\cache", StringComparison.OrdinalIgnoreCase)
-            || real.StartsWith(@"Z:\cache\", StringComparison.OrdinalIgnoreCase);
+        string? rest = Program.VirtualRelativePath(real);
+        return rest is not null && (rest.Equals("cache", StringComparison.OrdinalIgnoreCase)
+            || rest.StartsWith(@"cache\", StringComparison.OrdinalIgnoreCase));
     }
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
@@ -1541,11 +1547,11 @@ if (Container.Active || nativesHit)
                     return STATUS_ACCESS_DENIED;
             }
             IntPtr dh = MakeFakeHandle();
-            FakeHandles[dh] = new FakeFile { Buf = null, Pos = 0, IsDir = true, Real = @"Z:\" + rest, Name = name ?? "" };
+            FakeHandles[dh] = new FakeFile { Buf = null, Pos = 0, IsDir = true, Real = Program.RUNTIME_PATH + rest, Name = name ?? "" };
             ioStatus.Status = IntPtr.Zero;
             ioStatus.Information = new IntPtr(1);
             fileHandle = dh;
-            Log($"[NtCreateFile] FAKE VDIR handle=0x{dh:X} '{name}' -> 'Z:\\{rest}'");
+            Log($"[NtCreateFile] FAKE VDIR handle=0x{dh:X} '{name}' -> '{Program.RUNTIME_PATH}{rest}'");
             return 0;
         }
 
@@ -1591,7 +1597,7 @@ if (Container.Active || nativesHit)
         {
             if (entry.OpenReadCount > 0)
             {
-                Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (write open while readers) '{name}' -> 'Z:\\{rest}'");
+                Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (write open while readers) '{name}' -> '{Program.RUNTIME_PATH}{rest}'");
                 ioStatus.Status = new IntPtr(STATUS_SHARING_VIOLATION);
                 return STATUS_SHARING_VIOLATION;
             }
@@ -1601,7 +1607,7 @@ if (Container.Active || nativesHit)
         {
             if (entry.OpenWriteCount > 0)
             {
-                Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (read open while writer) '{name}' -> 'Z:\\{rest}'");
+                Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (read open while writer) '{name}' -> '{Program.RUNTIME_PATH}{rest}'");
                 ioStatus.Status = new IntPtr(STATUS_SHARING_VIOLATION);
                 return STATUS_SHARING_VIOLATION;
             }
@@ -1621,13 +1627,13 @@ if (Container.Active || nativesHit)
         IntPtr fh = MakeFakeHandle();
         FakeHandles[fh] = new FakeFile
         {
-            Buf = entry.Buf, Pos = 0, IsDir = false, Real = @"Z:\" + rest, Name = name ?? "",
+            Buf = entry.Buf, Pos = 0, IsDir = false, Real = Program.RUNTIME_PATH + rest, Name = name ?? "",
             AccessMode = write ? 1 : 0, VEntry = entry,
         };
         ioStatus.Status = IntPtr.Zero;
         ioStatus.Information = new IntPtr(1);
         fileHandle = fh;
-        Log($"[NtCreateFile] FAKE VFILE 0x{fh:X} '{name}' -> 'Z:\\{rest}' ({entry.Buf.Length} B, mode={(write ? "write" : "read")})");
+        Log($"[NtCreateFile] FAKE VFILE 0x{fh:X} '{name}' -> '{Program.RUNTIME_PATH}{rest}' ({entry.Buf.Length} B, mode={(write ? "write" : "read")})");
         return 0;
     }
 
@@ -1690,7 +1696,7 @@ if (Container.Active || nativesHit)
         string? rest = StripZPrefix(zPath);
         if (rest is null || !IsVirtualPath(rest) || !rest.StartsWith(@"cache\natives\", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"WriteVirtualNativesFile only accepts paths under Z:\\cache\\natives\\; got '{zPath}'");
+            throw new ArgumentException($"WriteVirtualNativesFile only accepts paths under {Path.Combine(Program.RUNTIME_PATH, "cache", "natives")}; got '{zPath}'");
         }
         VirtualEntry entry = GetOrCreateVirtualEntry(rest);
         EnsureBufferCapacity(entry.Buf, data.Length);
@@ -1709,7 +1715,7 @@ if (Container.Active || nativesHit)
         string? rest = StripZPrefix(zPath);
         if (rest is null || !IsVirtualPath(rest) || !rest.StartsWith(@"cache\natives", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"EnsureVirtualDir only accepts paths under Z:\\cache\\natives\\; got '{zPath}'");
+            throw new ArgumentException($"EnsureVirtualDir only accepts paths under {Path.Combine(Program.RUNTIME_PATH, "cache", "natives")}; got '{zPath}'");
         }
         EnsureVirtualAncestors(rest);
         VirtualDirs.TryAdd(rest, 0);
@@ -1784,7 +1790,7 @@ if (Container.Active || nativesHit)
                     if (f.AccessMode == 1) { ve.OpenWriteCount--; }
                     else { ve.OpenReadCount--; }
                     // PHASE18: delete-on-close (FileDispositionInformation) -> 浠庤櫄鎷熻〃绉婚櫎
-                    if (f.DeleteOnClose && VirtualFiles.TryRemove(f.Real[3..], out _))
+                    if (f.DeleteOnClose && VirtualFiles.TryRemove(Program.VirtualRelativePath(f.Real)!, out _))
                     {
                         ReleaseBuffer(ve.Buf);
                         Log($"[NtClose] FAKE 0x{handle:X} DELETED virtual file ({f.Name})");
@@ -1955,12 +1961,12 @@ if (Container.Active || nativesHit)
                     bool vfile = !vdir && VirtualFiles.ContainsKey(rest);
                     if (!vdir && !vfile)
                     {
-                        if (VerboseHooks) { Log($"[NtQueryAttributesFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                        if (VerboseHooks) { Log($"[NtQueryAttributesFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                         return STATUS_OBJECT_NAME_NOT_FOUND;
                     }
                     for (int i = 0; i < 40; i++) Marshal.WriteByte(fileInformation, i, 0);
                     if (vdir) { Marshal.WriteInt32(fileInformation, 36, 0x10); } // FILE_ATTRIBUTE_DIRECTORY
-                    if (VerboseHooks) { Log($"[NtQueryAttributesFile] FAKE V{(vdir ? "dir" : "file")} '{name}' -> 'Z:\\{rest}'"); }
+                    if (VerboseHooks) { Log($"[NtQueryAttributesFile] FAKE V{(vdir ? "dir" : "file")} '{name}' -> '{Program.RUNTIME_PATH}{rest}'"); }
                     return 0;
                 }
                 string? real = TryMap(rest);
@@ -1974,7 +1980,7 @@ if (Container.Active || nativesHit)
                     if (VerboseHooks) { Log($"[NtQueryAttributesFile] FAKE {(isDir ? "dir" : "exists")} '{name}' -> '{real}'"); }
                     return 0;
                 }
-                if (VerboseHooks) { Log($"[NtQueryAttributesFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                if (VerboseHooks) { Log($"[NtQueryAttributesFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
             return _origNtQueryAttributesFile!(ref objAttr, fileInformation);
@@ -2008,14 +2014,14 @@ if (Container.Active || nativesHit)
                     }
                     if (!vdir && !vfile)
                     {
-                        if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                        if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                         return STATUS_OBJECT_NAME_NOT_FOUND;
                     }
                     for (int i = 0; i < 56; i++) Marshal.WriteByte(fileInformation, i, 0);
                     Marshal.WriteInt64(fileInformation, 32, vlen); // AllocationSize
                     Marshal.WriteInt64(fileInformation, 40, vlen); // EndOfFile
                     if (vdir) { Marshal.WriteInt32(fileInformation, 48, 0x10); } // FILE_ATTRIBUTE_DIRECTORY
-                    if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] FAKE V{(vdir ? "dir" : "file")} '{name}' -> 'Z:\\{rest}' ({vlen} B)"); }
+                    if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] FAKE V{(vdir ? "dir" : "file")} '{name}' -> '{Program.RUNTIME_PATH}{rest}' ({vlen} B)"); }
                     return 0;
                 }
                 string? real = TryMap(rest);
@@ -2033,7 +2039,7 @@ if (Container.Active || nativesHit)
                     if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] FAKE {(isDir ? "dir" : "exists")} '{name}' -> '{real}' ({sz} B)"); }
                     return 0;
                 }
-                if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
+                if (VerboseHooks) { Log($"[NtQueryFullAttributesFile] virtual path missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
             return _origNtQueryFullAttributesFile!(ref objAttr, fileInformation);
@@ -2304,7 +2310,7 @@ private static int ServeDirectoryQuery(FakeFile f, IntPtr fileHandle, out IO_STA
             {
                 if (IsVirtualReal(f.Real))
                 {
-                    string vdir = f.Real[3..];
+                    string vdir = Program.VirtualRelativePath(f.Real)!;
                     string vprefix = vdir.Length == 0 ? "" : vdir + @"\";
                     foreach (string k in VirtualDirs.Keys)
                     {
@@ -2326,7 +2332,7 @@ private static int ServeDirectoryQuery(FakeFile f, IntPtr fileHandle, out IO_STA
                 }
                 else if (IsContainerReal(f.Real))
                 {
-                    string rest = f.Real[3..];
+                    string rest = Program.VirtualRelativePath(f.Real)!;
                     string? key = rest.Length == 0 ? "" : (Container.TryMapKey(rest, out string k, out bool isDir) && isDir ? k : null);
                     if (key is not null)
                     {
@@ -3044,7 +3050,7 @@ private static int ServeDirectoryQuery(FakeFile f, IntPtr fileHandle, out IO_STA
     {
         if (IsContainerReal(realPath))
         {
-            string rest = realPath[3..];
+            string rest = Program.VirtualRelativePath(realPath)!;
             if (Container.TryMapKey(rest, out string key, out bool isDir) && !isDir)
             {
                 long len = Container.GetLength(key);
