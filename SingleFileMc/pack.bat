@@ -1,0 +1,1 @@
+@cmd /q /c "cd minecraft&C:\Users\admin\.jdks\ms-17.0.20.1\bin\jar.exe cvfe mc.jar net.minecraft.client.main.Main -C mc .&rmdir /s /q mc&cd ..\..&make&cd artifacts&singlefilemc&timeout /t 10"

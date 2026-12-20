@@ -1,90 +1,65 @@
 using System.Buffers.Binary;
 using System.Collections.Frozen;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using SharpCompress.Archives;
+using SharpCompress.Archives.SevenZip;
 
 namespace SingleFileMc;
 
 /// <summary>
-/// 容器数据源: exe 尾部附加的 Store(不压缩)zip。
-///
-/// 机制 (阶段 2, PHASE10-CONTAINER):
-///   1. Init() 在宿主最早期执行: mmap 自身 exe (CreateFileMappingW + MapViewOfFile,
-///      PAGE_READONLY), 全程 Int64 偏移 (容器 zip 可到 ~1.3GB, 避免 32 位偏移问题)。
-///   2. 尾部扫描 EOCD (0x06054b50, commentLen 校验) -> 中央目录偏移/条目数 ->
-///      逐条目解析 (46 B 中央目录头: sig@0, method@10, compSize@20, uncompSize@24,
-///      fnameLen@28, extraLen@30, commentLen@32, localOff@42;
-///      dataOffset = localOff + 30 + fnameLen + extraLen)。
-///   3. Store 校验: 任何条目 method != 0 (或 compSize != uncompSize) -> 打印错误并
-///      Environment.Exit(ExitNotStore) —— 容器必须是零压缩, 运行时不做解压。
-///   4. 目录表 FrozenDictionary (键 = '/' 分隔条目名, 目录键无尾斜杠), 只读。
-///   5. API: OpenRead / GetLength / ReadAt (直接读映射内存, 零拷贝, 不依赖 ZipArchive)。
-///
-/// 映射规则 (rest = Z: 路径去前缀, '\' 分隔; 键 = 容器条目名, '/' 分隔):
-///   - rest 精确匹配条目            -> 该条目 (Z:\openjdk\bin\java.dll -> openjdk/bin/java.dll;
-///                                     Z:\minecraft\versions\... -> minecraft/versions\... 等)
-///   - 其余                         -> "&lt;jdk顶层名&gt;/" + rest     (Z:\bin\java.dll -> openjdk/bin/java.dll)
-///
-/// PHASE13 (VFS 换层): zip 顶层由 jdk-25.0.4.7-hotspot/ + .minecraft/ 改为 openjdk/ + minecraft/,
-/// 虚拟映射 Z:\openjdk\... 与 Z:\minecraft\... 同容器条目一一对应 —— 旧版
-/// "minecraft\ 前缀 -> .minecraft/..." 的换层逻辑已删除 (Z:\minecraft\... 直接精确命中)。
-///
-/// 无尾部 zip 时 Active=false, 调用方回退真实磁盘别名 (既有 TryMap 磁盘分支)。
-/// 映射只读: 假 SEC_IMAGE 布局 (MapImageLayout) 仍用现有 VirtualAlloc RWX 副本,
-/// 容器映射本身永远 PAGE_READONLY, 不被写入。
+/// Reads a ZIP archive appended to the executable and exposes its entries as read-only paths.
 /// </summary>
 internal static unsafe class Container
 {
-    // ---- 退出码 (PHASE10-CONTAINER 记录) ----
-    public const int ExitNotStore = 100;   // 容器 zip 含非 Store 条目
-    public const int ExitInvalid = 101;    // zip 结构损坏 / 解析失败
-
-    // ---- zip 常量 ----
+    public const int ExitNotStore = 100;
+    public const int ExitInvalid = 101;
     private const uint SigEocd = 0x06054b50;
     private const uint SigCentral = 0x02014b50;
     private const int EocdSize = 22;
     private const int CentralSize = 46;
     private const int LocalHeaderSize = 30;
+    private const long Lzma2HistoryLimit = 256L * 1024 * 1024;
 
-    // ---- 状态 ----
-    private static byte* _base;                    // 映射基址 (exe+zip 全量)
-    private static long _mapLen;                   // 映射长度
-    private static long _zipStart;                 // zip 数据在文件中的起始偏移 (= exe 大小)
-    private static string _jdkPrefix = "";         // 容器 jdk 顶层目录名 (新分层 = openjdk)
+    private static byte* _base;
+    private static long _mapLen;
+    private static long _zipStart;
+    private static IArchive? _sevenZip;
+    private static FrozenDictionary<string, IArchiveEntry> _sevenZipEntries = FrozenDictionary<string, IArchiveEntry>.Empty;
+    private static readonly object SevenZipLock = new();
+    private static string _jdkPrefix = "";
     private static FrozenDictionary<string, Entry> _entries = FrozenDictionary<string, Entry>.Empty;
+    private static FrozenDictionary<string, string?> _caseInsensitiveKeys = FrozenDictionary<string, string?>.Empty;
     private static FrozenDictionary<string, byte> _dirs = FrozenDictionary<string, byte>.Empty;
-    // 父目录键 (无尾斜杠) -> 子条目名 -> (IsDir, Length); "" = 顶层
     private static FrozenDictionary<string, FrozenDictionary<string, ChildInfo>> _children =
         FrozenDictionary<string, FrozenDictionary<string, ChildInfo>>.Empty;
 
-    /// <summary>尾部 zip 是否存在且解析成功。false = 回退真实磁盘别名。</summary>
     public static bool Active { get; private set; }
 
-    /// <summary>容器 jdk 顶层目录名 (Z: 前缀映射用)。</summary>
     public static string JdkPrefix => _jdkPrefix;
 
-    /// <summary>zip 数据在 exe 文件中的起始偏移 (记录用)。</summary>
     public static long ZipStart => _zipStart;
 
-    /// <summary>容器条目 (目录表值, 只读)。</summary>
     private readonly struct Entry
     {
-        public readonly long DataOffset;   // 数据区起始 (local header 30 + name + extra 之后)
-        public readonly long Length;       // uncompressed size (== compressed size, Store)
+        public readonly long DataOffset;
+        public readonly long Length;
+        public readonly long CompressedLength;
         public readonly bool IsDir;
         public readonly ushort Method;
 
-        public Entry(long dataOffset, long length, bool isDir, ushort method)
+        public Entry(long dataOffset, long length, long compressedLength, bool isDir, ushort method)
         {
             DataOffset = dataOffset;
             Length = length;
+            CompressedLength = compressedLength;
             IsDir = isDir;
             Method = method;
         }
     }
 
-    /// <summary>子条目 (目录枚举用)。</summary>
     private readonly struct ChildInfo
     {
         public readonly bool IsDir;
@@ -97,12 +72,6 @@ internal static unsafe class Container
         }
     }
 
-    // ------------------------------------------------------------------ Init
-
-    /// <summary>
-    /// 初始化容器: mmap 自身 exe -> 尾部找 EOCD -> 解析中央目录 -> Store 校验 -> 建目录表。
-    /// 必须在任何 ntdll detour 安装之前调用 (本方法用 File API + 可能 Environment.Exit)。
-    /// </summary>
     public static void Init()
     {
         try
@@ -111,8 +80,7 @@ internal static unsafe class Container
         }
         catch (Exception ex)
         {
-            // 解析失败: 打印完整异常并退出 (容器损坏不可静默回退 —— Store 校验是安全语义)
-            Console.Error.WriteLine($"[container] FATAL: 容器解析失败:\n{ex}");
+            Logger.Fatal($"Container Resolution failed:\n{ex}");
             Environment.Exit(ExitInvalid);
         }
     }
@@ -124,24 +92,16 @@ internal static unsafe class Container
             IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
         if (h.IsInvalid)
         {
-            Console.WriteLine($"[container] CreateFileW({exePath}) failed win32={Marshal.GetLastWin32Error()} -> 回退磁盘别名");
+            Logger.Info("[container] CreateFileW({0}) failed win32={1}; trying disk fallback", exePath, Marshal.GetLastWin32Error());
             return;
         }
         if (!GetFileSizeEx(h.DangerousGetHandle(), out long fileLen) || fileLen < EocdSize)
         {
-            Console.WriteLine("[container] 无尾部 zip (文件过小) -> 回退磁盘别名");
+            Logger.Info("[container] No appended ZIP (file too small); using disk fallback");
             return;
         }
 
-        // ---- 尾部扫描 EOCD (最多回看 64KB + 22; commentLen 与文件尾距离一致才接受) ----
         long eocdPos = FindEocd(h, fileLen);
-        if (eocdPos < 0)
-        {
-            Console.WriteLine("[container] 无尾部 zip (未找到 EOCD 0x06054b50) -> 回退磁盘别名");
-            return;
-        }
-
-        // ---- mmap 整个 exe (只读, 全程 Int64; 映射句柄由进程生命周期持有) ----
         IntPtr map = CreateFileMappingW(h.DangerousGetHandle(), IntPtr.Zero, PAGE_READONLY, 0, 0, null);
         if (map == IntPtr.Zero)
         {
@@ -154,24 +114,75 @@ internal static unsafe class Container
         }
         _base = baseAddr;
         _mapLen = fileLen;
+        if (fileLen >= 16 && new ReadOnlySpan<byte>(_base + fileLen - 16, 8).SequenceEqual("SFMC7Z01"u8))
+        {
+            long length = BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(_base + fileLen - 8, 8));
+            if (length < 32 || length > fileLen - 16) { throw new InvalidDataException("Invalid 7z footer length"); }
+            InitSevenZip(fileLen - 16 - length, length);
+        }
+        else if (eocdPos >= 0) { InitMapped(fileLen, eocdPos); }
+        else { Logger.Info("[container] No appended archive; using disk fallback"); }
+    }
 
-        // ---- EOCD 头 (22 B) ----
+    private static void InitSevenZip(long start, long length)
+    {
+        _zipStart = start;
+        SharpCompress.Common.DictionarySizeLimits.Lzma2 = Lzma2HistoryLimit;
+        Logger.Info("[container] LZMA2 history limit: {0} MiB", Lzma2HistoryLimit / (1024 * 1024));
+        var source = new UnmanagedMemoryStream(_base + start, length);
+        IArchive archive = SevenZipArchive.OpenArchive(source);
+        if (archive.IsEncrypted) { throw new InvalidDataException("Encrypted 7z archives are not supported"); }
+        var entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
+        var archiveEntries = new Dictionary<string, IArchiveEntry>(StringComparer.Ordinal);
+        var dirs = new HashSet<string>(StringComparer.Ordinal);
+        var children = new Dictionary<string, SortedDictionary<string, ChildInfo>>(StringComparer.Ordinal);
+        foreach (IArchiveEntry item in archive.Entries)
+        {
+            string key = (item.Key ?? throw new InvalidDataException("Unnamed 7z entry")).Replace('\\', '/').TrimEnd('/');
+            if (item.IsEncrypted || item.IsSplitAfter || item.LinkTarget is not null || !item.IsComplete || item.Size < 0)
+            {
+                throw new InvalidDataException($"Unsupported 7z entry: {key}");
+            }
+            if (key.Length == 0 || !entries.TryAdd(key, new Entry(0, item.Size, 0, item.IsDirectory, 0)))
+            {
+                throw new InvalidDataException($"Invalid or duplicate 7z entry: {key}");
+            }
+            archiveEntries.Add(key, item);
+            if (item.IsDirectory) { dirs.Add(key); }
+            string? parent = GetParent(key);
+            string child = parent is null ? key : key[(parent.Length + 1)..];
+            if (!children.TryGetValue(parent ?? "", out SortedDictionary<string, ChildInfo>? group))
+            {
+                group = new SortedDictionary<string, ChildInfo>(StringComparer.Ordinal);
+                children[parent ?? ""] = group;
+            }
+            group[child] = new ChildInfo(item.IsDirectory, item.Size);
+        }
+        _sevenZip = archive;
+        _sevenZipEntries = archiveEntries.ToFrozenDictionary(StringComparer.Ordinal);
+        InitIndex(entries, dirs, children);
+        Logger.Info("[container] 7z archive loaded: compressed={0} bytes", length);
+    }
+
+    private static void InitMapped(long fileLen, long eocdPos)
+    {
         ushort count = ReadU16(eocdPos + 8);
         uint cdSize = ReadU32(eocdPos + 12);
         uint cdOffset = ReadU32(eocdPos + 16);
         ushort commentLen = ReadU16(eocdPos + 20);
-        // zip 被追加到 exe 尾部: zip 内部偏移 (localOff/cdOffset) 以 zip 文件自身为 0 基,
-        // 映射内存中实际位置 = zipBase + 内部偏移。zipBase 由文件总长反推:
-        // zip 长度 = cdOffset + cdSize + 22 + commentLen (中央目录 + EOCD 在 zip 尾部)。
+        if (ReadU16(eocdPos + 4) != 0 || ReadU16(eocdPos + 6) != 0 || count != ReadU16(eocdPos + 10)
+            || count == ushort.MaxValue || cdSize == uint.MaxValue || cdOffset == uint.MaxValue)
+        {
+            throw new InvalidDataException("Multi-disk and ZIP64 archives are not supported");
+        }
         long zipBase = fileLen - ((long)cdOffset + cdSize + EocdSize + commentLen);
         if (zipBase < 0 || zipBase + cdOffset + cdSize > eocdPos)
         {
-            throw new InvalidDataException($"zip 基址越界: zipBase={zipBase} cdOffset={cdOffset} cdSize={cdSize} eocdPos={eocdPos}");
+            throw new InvalidDataException($"zip out: zipBase={zipBase} cdOffset={cdOffset} cdSize={cdSize} eocdPos={eocdPos}");
         }
         _zipStart = zipBase;
-        Console.WriteLine($"[container] EOCD@{eocdPos} entries={count} cdOffset={cdOffset} cdSize={cdSize} zipBase={zipBase} fileLen={fileLen}");
+        Logger.Debug("[container] EOCD={0}, entries={1}, centralOffset={2}, centralSize={3}, zipBase={4}, fileLength={5}", eocdPos, count, cdOffset, cdSize, zipBase, fileLen);
 
-        // ---- 逐条目解析中央目录 (映射内存直读) ----
         var entries = new Dictionary<string, Entry>(count * 2, StringComparer.Ordinal);
         var dirs = new HashSet<string>(StringComparer.Ordinal);
         var children = new Dictionary<string, SortedDictionary<string, ChildInfo>>(StringComparer.Ordinal);
@@ -180,13 +191,14 @@ internal static unsafe class Container
         {
             if (pos + CentralSize > eocdPos)
             {
-                throw new InvalidDataException($"中央目录第 {i} 条越界 @{pos}");
+                throw new InvalidDataException($"Central directory entry {i} is out of bounds at {pos}");
             }
             uint sig = ReadU32(pos);
             if (sig != SigCentral)
             {
-                throw new InvalidDataException($"中央目录第 {i} 条签名错误: 0x{sig:X8} @{pos}");
+                throw new InvalidDataException($"Invalid central directory signature 0x{sig:X8} at {pos}");
             }
+            ushort flags = ReadU16(pos + 8);
             ushort method = ReadU16(pos + 10);
             uint csize = ReadU32(pos + 20);
             uint usize = ReadU32(pos + 24);
@@ -194,34 +206,45 @@ internal static unsafe class Container
             int extraLen = ReadU16(pos + 30);
             int entryCommentLen = ReadU16(pos + 32);
             uint localOff = ReadU32(pos + 42);
-
-            // ---- Store 校验 (安全语义): method != 0 或 压缩/原始大小不一致 -> 报错退出 ----
-            if (method != 0)
+            long next = pos + CentralSize + fnameLen + extraLen + entryCommentLen;
+            if (next > eocdPos || fnameLen == 0) { throw new InvalidDataException($"Invalid central entry {i}"); }
+            string name = ReadName(pos + CentralSize, fnameLen);
+            if ((flags & 1) != 0 || (method != 0 && method != 8))
             {
-                string name = ReadName(pos + CentralSize, fnameLen);
-                Console.Error.WriteLine($"[container] FATAL: 条目 '{name}' method={method} (非 Store) —— 容器必须是零压缩 zip");
-                Console.Error.WriteLine($"[container] 拒绝启动 (退出码 {ExitNotStore})");
-                Environment.Exit(ExitNotStore);
+                throw new InvalidDataException($"Unsupported encrypted or compression method {method} entry: {name}");
             }
-            if (csize != usize)
+            if (csize == uint.MaxValue || usize == uint.MaxValue || localOff == uint.MaxValue)
             {
-                string name = ReadName(pos + CentralSize, fnameLen);
-                Console.Error.WriteLine($"[container] FATAL: 条目 '{name}' compSize({csize}) != uncompSize({usize}) —— Store 语义被破坏");
-                Console.Error.WriteLine($"[container] 拒绝启动 (退出码 {ExitNotStore})");
-                Environment.Exit(ExitNotStore);
+                throw new InvalidDataException($"ZIP64 entry is not supported: {name}");
             }
-
-            long dataOffset = zipBase + (long)localOff + LocalHeaderSize + fnameLen + extraLen;
-            if (dataOffset + usize > eocdPos)
+            if (method == 0 && csize != usize)
             {
-                throw new InvalidDataException($"条目@{i} 数据越界: dataOffset={dataOffset} size={usize} eocdPos={eocdPos}");
+                throw new InvalidDataException($"Stored entry has mismatched sizes: {name}");
             }
-            bool isDir = fnameLen > 0 && _base[pos + CentralSize + fnameLen - 1] == (byte)'/';
-            string key = ReadName(pos + CentralSize, fnameLen).TrimEnd('/');
-            entries[key] = new Entry(dataOffset, usize, isDir, method);
+            long local = zipBase + localOff;
+            if (local < zipBase || local + LocalHeaderSize > zipBase + cdOffset
+                || ReadU32(local) != 0x04034b50 || ReadU16(local + 8) != method
+                || ReadU16(local + 6) != flags)
+            {
+                throw new InvalidDataException($"Invalid local header: {name}");
+            }
+            int localNameLength = ReadU16(local + 26);
+            int localExtraLength = ReadU16(local + 28);
+            long dataOffset = local + LocalHeaderSize + localNameLength + localExtraLength;
+            if (dataOffset > zipBase + cdOffset || csize > zipBase + cdOffset - dataOffset
+                || localNameLength != fnameLen || !new ReadOnlySpan<byte>(_base + local + LocalHeaderSize, localNameLength)
+                    .SequenceEqual(new ReadOnlySpan<byte>(_base + pos + CentralSize, fnameLen)))
+            {
+                throw new InvalidDataException($"Invalid local entry data: {name}");
+            }
+            bool isDir = name.EndsWith('/');
+            string key = name.TrimEnd('/');
+            if (key.Length == 0 || !entries.TryAdd(key, new Entry(dataOffset, usize, csize, isDir, method)))
+            {
+                throw new InvalidDataException($"Invalid or duplicate entry: {name}");
+            }
             if (isDir) { dirs.Add(key); }
 
-            // ---- 子条目分组 (目录枚举用): 父键 + 子名 ----
             string? parent = GetParent(key);
             string childName = parent is null ? key : key[(parent.Length + 1)..];
             if (!children.TryGetValue(parent ?? "", out SortedDictionary<string, ChildInfo>? grp))
@@ -235,10 +258,14 @@ internal static unsafe class Container
         }
         if (pos != eocdPos)
         {
-            throw new InvalidDataException($"中央目录尾部残留 {eocdPos - pos} B");
+            throw new InvalidDataException($"remains {eocdPos - pos} B");
         }
+        InitIndex(entries, dirs, children);
+    }
 
-        // ---- 隐式父目录补全 (文件条目 "a/b/c" 的父 "a/b"、"a" 必须可当目录枚举) ----
+    private static void InitIndex(Dictionary<string, Entry> entries, HashSet<string> dirs,
+        Dictionary<string, SortedDictionary<string, ChildInfo>> children)
+    {
         var allDirs = new HashSet<string>(dirs, StringComparer.Ordinal);
         foreach (string k in entries.Keys)
         {
@@ -249,10 +276,31 @@ internal static unsafe class Container
                 idx = k.IndexOf('/', idx + 1);
             }
         }
+        foreach (string dir in allDirs)
+        {
+            if (entries.TryGetValue(dir, out Entry existing) && !existing.IsDir)
+            {
+                throw new InvalidDataException($"Entry is both a file and directory: {dir}");
+            }
+            if (!entries.ContainsKey(dir)) { entries.Add(dir, new Entry(0, 0, 0, true, 0)); }
+            string? parent = GetParent(dir);
+            string child = parent is null ? dir : dir[(parent.Length + 1)..];
+            if (!children.TryGetValue(parent ?? "", out SortedDictionary<string, ChildInfo>? group))
+            {
+                group = new SortedDictionary<string, ChildInfo>(StringComparer.Ordinal);
+                children[parent ?? ""] = group;
+            }
+            group[child] = new ChildInfo(true, 0);
+        }
         _dirs = allDirs.ToFrozenDictionary(k => k, _ => (byte)1, StringComparer.Ordinal);
         _entries = entries.ToFrozenDictionary(StringComparer.Ordinal);
+        var caseInsensitiveKeys = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (string entryKey in entries.Keys)
+        {
+            if (!caseInsensitiveKeys.TryAdd(entryKey, entryKey)) { caseInsensitiveKeys[entryKey] = null; }
+        }
+        _caseInsensitiveKeys = caseInsensitiveKeys.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-        // ---- 子条目分组冻结 (含隐式父目录的空组, 枚举时不缺键) ----
         var childMap = new Dictionary<string, Dictionary<string, ChildInfo>>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, SortedDictionary<string, ChildInfo>> kv in children)
         {
@@ -262,7 +310,6 @@ internal static unsafe class Container
         {
             if (!childMap.ContainsKey(d)) { childMap[d] = new Dictionary<string, ChildInfo>(StringComparer.Ordinal); }
         }
-        childMap[""] = new Dictionary<string, ChildInfo>(StringComparer.Ordinal);
         var frozenChildren = new Dictionary<string, FrozenDictionary<string, ChildInfo>>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, Dictionary<string, ChildInfo>> kv in childMap)
         {
@@ -270,23 +317,13 @@ internal static unsafe class Container
         }
         _children = frozenChildren.ToFrozenDictionary(StringComparer.Ordinal);
 
-        // ---- jdk 顶层名推导: 存在 "{prefix}/bin/server/jvm.dll" 的条目 ----
-        foreach (string k in _entries.Keys)
+        _jdkPrefix = "";
+        if (!_entries.ContainsKey("bin/server/jvm.dll"))
         {
-            int slash = k.IndexOf('/');
-            if (slash > 0 && k.AsSpan(slash + 1).SequenceEqual("bin/server/jvm.dll"))
-            {
-                _jdkPrefix = k[..slash];
-                break;
-            }
-        }
-        if (_jdkPrefix.Length == 0)
-        {
-            // 无 jvm.dll 的容器也允许 (仅 MC 数据树), 取第一个顶层键作为 jdk 前缀候选 (仅用于 Z: 前缀映射)
             foreach (string k in _entries.Keys)
             {
                 int slash = k.IndexOf('/');
-                if (slash > 0)
+                if (slash > 0 && k.AsSpan(slash + 1).Equals("bin/server/jvm.dll", StringComparison.OrdinalIgnoreCase))
                 {
                     _jdkPrefix = k[..slash];
                     break;
@@ -295,17 +332,12 @@ internal static unsafe class Container
         }
 
         Active = true;
-        Console.WriteLine($"[container] OK: {_entries.Count} entries, {_dirs.Count} dirs, jdkPrefix='{_jdkPrefix}', mapLen={_mapLen}");
+        Logger.Info("[container] Ready: {0} entries, {1} directories, JDK prefix='{2}', mapped bytes={3}", _entries.Count, _dirs.Count, _jdkPrefix, _mapLen);
     }
 
     // ------------------------------------------------------------------ 映射规则
 
-    /// <summary>
-    /// Z: 路径 rest (反斜杠, 无 "Z:\" 前缀) -> 容器键 (正斜杠, 无尾斜杠)。
-    /// 规则: ①精确 ②其余 -> jdkPrefix/...。
-    /// PHASE13: zip 顶层 = openjdk/ + minecraft/, Z:\minecraft\... 与容器条目 minecraft/...
-    /// 一一对应 (旧版 "minecraft\ 前缀 -> .minecraft/..." 的换层规则已删除)。
-    /// </summary>
+    /// <summary>Maps a Z: path to an archive key, trying the exact path before the JDK prefix.</summary>
     public static bool TryMapKey(string rest, out string key, out bool isDir)
     {
         key = "";
@@ -313,17 +345,26 @@ internal static unsafe class Container
         if (!Active || string.IsNullOrEmpty(rest)) { return false; }
         string k = rest.Replace('\\', '/');
 
-        // ① 精确匹配 (Z:\openjdk\bin\java.dll -> openjdk/bin/java.dll;
-        //    Z:\minecraft\versions\x.json -> minecraft/versions/x.json)
         if (_entries.ContainsKey(k)) { return Get(k, out key, out isDir); }
 
-        // ② 无顶层名的 Z: 路径 (Z:\bin\java.dll) -> openjdk/bin/java.dll
-        if (_jdkPrefix.Length > 0 && !k.StartsWith(_jdkPrefix + "/", StringComparison.OrdinalIgnoreCase))
+        string? prefixed = _jdkPrefix.Length > 0 && !k.StartsWith(_jdkPrefix + "/", StringComparison.OrdinalIgnoreCase)
+            ? _jdkPrefix + "/" + k : null;
+        if (prefixed is not null && _entries.ContainsKey(prefixed)) { return Get(prefixed, out key, out isDir); }
+        if (TryGetCaseInsensitive(k, out key, out isDir)) { return true; }
+        return prefixed is not null && TryGetCaseInsensitive(prefixed, out key, out isDir);
+    }
+
+    private static bool TryGetCaseInsensitive(string requested, out string key, out bool isDir)
+    {
+        key = "";
+        isDir = false;
+        if (!_caseInsensitiveKeys.TryGetValue(requested, out string? canonical)) { return false; }
+        if (canonical is null)
         {
-            string k2 = _jdkPrefix + "/" + k;
-            if (_entries.ContainsKey(k2)) { return Get(k2, out key, out isDir); }
+            Logger.Error("[container] Ambiguous case-insensitive path: {0}", requested);
+            return false;
         }
-        return false;
+        return Get(canonical, out key, out isDir);
     }
 
     private static bool Get(string key, out string outKey, out bool isDir)
@@ -334,52 +375,152 @@ internal static unsafe class Container
         return true;
     }
 
-    /// <summary>容器条目是否存在 (键 = 相对 Minecraft 树根的正斜杠路径, 与 zip 条目一致;
-    /// 容器激活时是唯一数据源)。</summary>
     public static bool HasEntry(string key)
     {
         return Active && _entries.ContainsKey(key);
     }
 
-    // ------------------------------------------------------------------ 数据 API
 
-    /// <summary>打开容器文件 (顺序读)。不存在返回 null。</summary>
     public static ContainerFile? OpenRead(string key)
     {
         if (!Active || !_entries.TryGetValue(key, out Entry e) || e.IsDir) { return null; }
         return new ContainerFile(key, e.Length);
     }
 
-    /// <summary>条目长度 (字节)。</summary>
     public static long GetLength(string key)
     {
-        if (!Active || !_entries.TryGetValue(key, out Entry e)) { throw new KeyNotFoundException($"容器缺条目: {key}"); }
+        if (!Active || !_entries.TryGetValue(key, out Entry e)) { throw new KeyNotFoundException($"Container entry not found: {key}"); }
         return e.Length;
     }
 
-    /// <summary>是否存在 (文件)。</summary>
     public static bool HasFile(string key) => Active && _entries.ContainsKey(key) && !_dirs.ContainsKey(key);
 
-    /// <summary>是否存在 (目录)。</summary>
     public static bool HasDir(string key) => Active && _dirs.ContainsKey(key);
 
-    /// <summary>直接读映射内存: dest[0..dest.Length) <- 条目数据 [offset, offset+len)。越界抛异常。</summary>
+    public static string MaterializeRuntime(string virtualJvmPath, string runtimeHome)
+    {
+        if (!Active)
+        {
+            throw new InvalidOperationException("Cannot materialize runtime files without an active container");
+        }
+
+        string normalizedPath = virtualJvmPath.Replace('/', '\\');
+        if (normalizedPath.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)
+            || normalizedPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedPath = normalizedPath[4..];
+        }
+        if (normalizedPath.Length < 3 || (normalizedPath[0] != 'Z' && normalizedPath[0] != 'z')
+            || normalizedPath[1] != ':' || normalizedPath[2] != '\\')
+        {
+            throw new ArgumentException($"Runtime JVM path must be under the virtual Z: drive: {virtualJvmPath}", nameof(virtualJvmPath));
+        }
+
+        string rest = normalizedPath[3..].Replace('\\', '/');
+        if (!TryMapKey(rest, out string jvmKey, out bool isDirectory) || isDirectory
+            || !jvmKey.EndsWith("bin/server/jvm.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FileNotFoundException($"Configured JVM library was not found in container for virtual path '{virtualJvmPath}' (archive key: '{jvmKey}')");
+        }
+
+        string prefix = jvmKey[..^"bin/server/jvm.dll".Length];
+        string root = Path.GetFullPath(runtimeHome);
+        string rootWithSeparator = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+        string[] runtimeDirectories = ["bin", "conf", "include", "jmods", "legal", "lib", "man"];
+
+        Directory.CreateDirectory(root);
+        int extracted = 0;
+        foreach (KeyValuePair<string, Entry> item in _entries)
+        {
+            if (item.Value.IsDir || !item.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string relativePath = item.Key[prefix.Length..];
+            int slash = relativePath.IndexOf('/');
+            string topLevel = slash < 0 ? relativePath : relativePath[..slash];
+            bool nativeLibrary = relativePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+            if (!nativeLibrary && slash >= 0 && !runtimeDirectories.Contains(topLevel, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string targetPath = Path.GetFullPath(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!targetPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Runtime file path escapes destination directory: {item.Key}");
+            }
+
+            if (File.Exists(targetPath) && new FileInfo(targetPath).Length == item.Value.Length)
+            {
+                continue;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            File.WriteAllBytes(targetPath, ReadAllBytes(item.Key));
+            extracted++;
+        }
+
+        string jvmPath = Path.Combine(root, "bin", "server", "jvm.dll");
+        string modulesPath = Path.Combine(root, "lib", "modules");
+        if (!File.Exists(jvmPath) || !File.Exists(modulesPath))
+        {
+            throw new IOException($"Incomplete runtime extracted from archive prefix '{prefix}': jvm.dll={File.Exists(jvmPath)}, lib/modules={File.Exists(modulesPath)}");
+        }
+
+        Logger.Info("Materialized {0} runtime file(s) from container prefix '{1}' to {2}", extracted, prefix, root);
+        return root;
+    }
+
     public static void ReadAt(string key, Span<byte> dest, long offset)
     {
-        if (!Active) { throw new InvalidOperationException("容器未激活"); }
+        if (!Active) { throw new InvalidOperationException("Container is not active"); }
         Entry e = _entries[key];
-        if (offset < 0 || offset + dest.Length > e.Length)
+        if (offset < 0 || offset > e.Length || dest.Length > e.Length - offset)
         {
-            throw new ArgumentOutOfRangeException(nameof(offset), $"容器读越界: key={key} offset={offset} len={dest.Length} size={e.Length}");
+            throw new ArgumentOutOfRangeException(nameof(offset), $"Container read out of range: key={key} offset={offset} length={dest.Length} size={e.Length}");
         }
-        long src = e.DataOffset + offset;
-        fixed (byte* pd = dest)
+        if (_sevenZip is not null)
         {
-            Buffer.MemoryCopy(_base + src, pd, dest.Length, dest.Length);
+            lock (SevenZipLock)
+            {
+                using Stream decoded = _sevenZipEntries[key].OpenEntryStream();
+                ReadDecoded(key, decoded, dest, offset, e.Length);
+            }
+            return;
+        }
+        if (e.Method == 0)
+        {
+            fixed (byte* pd = dest)
+            {
+                Buffer.MemoryCopy(_base + e.DataOffset + offset, pd, dest.Length, dest.Length);
+            }
+            return;
+        }
+
+        using var source = new UnmanagedMemoryStream(_base + e.DataOffset, e.CompressedLength);
+        using var inflater = new DeflateStream(source, CompressionMode.Decompress);
+        ReadDecoded(key, inflater, dest, offset, e.Length);
+    }
+
+    private static void ReadDecoded(string key, Stream decoded, Span<byte> dest, long offset, long length)
+    {
+        bool full = offset == 0 && dest.Length == length;
+        Span<byte> skip = stackalloc byte[8192];
+        while (offset > 0)
+        {
+            int read = decoded.Read(skip[..(int)Math.Min(offset, skip.Length)]);
+            if (read == 0) { throw new InvalidDataException($"Truncated compressed entry: {key}"); }
+            offset -= read;
+        }
+        decoded.ReadExactly(dest);
+        if (full && decoded.ReadByte() != -1)
+        {
+            throw new InvalidDataException($"Compressed entry exceeds declared size: {key}");
         }
     }
 
-    /// <summary>整文件读入 byte[] (小文件用, 如版本 json)。</summary>
     public static byte[] ReadAllBytes(string key)
     {
         long len = GetLength(key);
@@ -388,33 +529,10 @@ internal static unsafe class Container
         return buf;
     }
 
-    /// <summary>目录枚举: key 目录 (无尾斜杠; "" = Z: 根合成) 下的直接子条目。</summary>
     public static List<(string Name, bool IsDir, long Length)> EnumerateChildren(string key)
     {
         var list = new List<(string, bool, long)>();
         if (!Active) { return list; }
-        if (key.Length == 0)
-        {
-            // Z: 根合成: 全部顶层目录 (容器条目第一段, 新分层含 openjdk 与 minecraft) + "minecraft" 别名。
-            // PHASE12 修复: 此前误枚举 jdkPrefix 的【内部】子项 (bin/conf/lib/...), JVM
-            // Path.toRealPath 逐组件在 Z:\ 根找不到 "openjdk" -> IOException
-            // -> "Error loading java.security file" (Security.loadMaster 前置失败)。
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string d in _dirs.Keys)
-            {
-                int slash = d.IndexOf('/');
-                string top = slash < 0 ? d : d[..slash];
-                if (top.Length > 0 && seen.Add(top))
-                {
-                    list.Add((top, true, 0));
-                }
-            }
-            if (seen.Add("minecraft"))
-            {
-                list.Add(("minecraft", true, 0));
-            }
-            return list;
-        }
         if (_children.TryGetValue(key, out var grp))
         {
             foreach (KeyValuePair<string, ChildInfo> kv in grp)
@@ -425,15 +543,11 @@ internal static unsafe class Container
         return list;
     }
 
-    /// <summary>目录键是否存在于容器 (隐式父目录也算)。</summary>
     public static bool IsDirKey(string key) => Active && _dirs.ContainsKey(key);
 
-    /// <summary>目录键的条目数 (记录用)。</summary>
     public static int EntryCount => Active ? _entries.Count : 0;
 
-    // ------------------------------------------------------------------ 顺序读文件句柄
 
-    /// <summary>容器文件顺序读句柄 (OpenRead 返回; Read 推进游标)。</summary>
     public sealed class ContainerFile
     {
         private readonly string _key;
@@ -459,20 +573,11 @@ internal static unsafe class Container
         }
     }
 
-    // ------------------------------------------------------------------ JIT 安全预热
-
-    /// <summary>
-    /// 预热容器读取路径 (detour 安装前调用): 键推导各分支 + 全量读 + 目录枚举。
-    /// 主工程 ReadFileToNative / TryMap 在 hook 栈上走这些路径, 必须提前编译。
-    /// </summary>
     public static void Warmup(string restProbe, string keyProbe)
     {
         if (!Active) { return; }
-        // 键推导分支 (PHASE13: minecraft 直映射 + jdk 前缀补全)
         _ = TryMapKey(restProbe, out _, out _);
-        _ = TryMapKey(@"minecraft\assets\indexes\32.json", out _, out _);
         _ = TryMapKey(@"bin\server\jvm.dll", out _, out _);
-        // 全量读 + 目录枚举
         if (_entries.TryGetValue(keyProbe, out Entry e) && !e.IsDir && e.Length > 0)
         {
             int chunk = (int)Math.Min(e.Length, 64 * 1024);
@@ -481,11 +586,9 @@ internal static unsafe class Container
         }
         _ = EnumerateChildren("");
         foreach (string d in _dirs.Keys.Take(4)) { _ = EnumerateChildren(d); }
-        _ = HasEntry("minecraft/versions/x.json");
-        Console.WriteLine("[prejit] warmed container read/map paths");
+        Logger.Debug("Container read and map paths warmed");
     }
 
-    // ------------------------------------------------------------------ 底层读映射
 
     private static byte* P(long off) => _base + off;
 
@@ -510,7 +613,6 @@ internal static unsafe class Container
         return idx < 0 ? null : key[..idx];
     }
 
-    // ------------------------------------------------------------------ P/Invoke
 
     private const uint GENERIC_READ = 0x80000000;
     private const uint FILE_SHARE_READ = 0x1;
@@ -550,13 +652,10 @@ internal static unsafe class Container
         return sb.ToString();
     }
 
-    /// <summary>尾部扫描 EOCD: 从文件尾回看最多 64KB+22 B, 匹配 0x06054b50 且
-    /// commentLen == fileLen - eocdPos - 22 (即 EOCD 紧贴文件尾或带注释)。找不到返回 -1。</summary>
     private static long FindEocd(SafeFileHandle h, long fileLen)
     {
         long tailStart = Math.Max(0, fileLen - (EocdBackScan + EocdSize));
         long tailLen = fileLen - tailStart;
-        // 必须先定位文件指针到 tailStart (ReadFile 从当前文件指针读, 默认 0 = 文件开头!)
         if (!SetFilePointerEx(h.DangerousGetHandle(), tailStart, IntPtr.Zero, FILE_BEGIN))
         {
             return -1;

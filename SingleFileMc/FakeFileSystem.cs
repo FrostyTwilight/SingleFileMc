@@ -8,101 +8,7 @@ using MinHook;
 namespace SingleFileMc;
 
 /// <summary>
-/// Spike: fake file I/O pipeline.
-/// Hooks ntdll; any path starting with Z:\ (normalized \??\Z:\ / \\?\Z:\ / case-insensitive)
-/// is redirected to a real file (容器激活时由 Container 服务; 否则回退 exe 旁磁盘别名, 见
-/// JdkRoot/McDataRoot) and served from a fake-handle table backed by the real file's bytes.
-/// Non-Z:\ paths fall through to the trampoline.
-///
-/// Hook set (12):
-///   S2a (9): NtCreateFile NtOpenFile NtReadFile NtClose NtQueryInformationFile NtQueryAttributesFile
-///            NtQueryFullAttributesFile NtQueryVolumeInformationFile NtSetInformationFile
-///   S3a (3): NtCreateSection NtMapViewOfSection NtUnmapViewOfSection
-///            - fake file handle -> REAL anonymous section of the file's byte length, stored as
-///              FakeSection { byte[] Data }; NtMapViewOfSection maps it via the real kernel and
-///              memcpy's the fake bytes in (data mapping only, SEC_COMMIT semantics; NO SEC_IMAGE /
-///              PE layout — that is the blocked S2b); NtUnmapViewOfSection unmaps + deregisters.
-///            PHASE12 勘误: 早期注释称 "kernelbase section 查询/关闭走 direct-syscall 绕过 ntdll
-///            导出" 是错的 —— cdb 反汇编证明 kernelbase CreateFileW/CreateFileMappingW/MapViewOfFile
-///            全链经 IAT 调 ntdll 导出 (零 direct syscall), 假句柄曾被真内核拒绝的真实原因是
-///            当时未覆盖的 ntdll 导出 (NtUnmapViewOfSectionEx / EA 查询链等) 把假句柄传入真内核。
-///            当前实现: 假 DATA section 走 REAL anonymous section (allocationAttributes 归一化
-///            SEC_COMMIT 0x8000000, run12 最小复现契约), 完全绕开对假句柄的内核校验。
-///
-///   S3b (this spike): the fake byte cache lives in NATIVE memory (NativeMemory.Alloc) with
-///            explicit refcounting (FakeFile owns 1 ref; each FakeSection sharing the buffer
-///            AddRefs; freed when the last holder closes). A managed byte[] cache of a 15.9MB file
-///            is an LOH allocation; combined with the CLR-side ReadAllBytes result it pushed
-///            trigger_gc_for_alloc, and the GC's stomp_write_barrier -> ExecutableAllocator::MapRW
-///            -> MapViewOfFile re-entered the NtMapViewOfSection detour -> managed hook ->
-///            RareDisablePreemptiveGC -> WaitUntilGCComplete self-deadlock -> 0xC0000409 fail-fast
-///            (crash4.dmp, WER subcode 0xC0000409). NativeMemory removes the hook-side LOH
-///            sources; GC.TryStartNoGCRegion (Program.Main) removes the GC itself.
-///
-///   S3b (check 13, this spike): the JVM's ZipFile.Source reads the jar through
-///            RandomAccessFile.seek -> SetFilePointerEx -> NtSetInformationFile(FilePositionInformation)
-///            + readFully -> NtReadFile(NULL offset). Without a NtSetInformationFile hook the seek
-///            hit the real kernel with our fabricated handle -> STATUS_INVALID_HANDLE -> ZipFile
-///            ctor threw -> JarLoader invalidated the jar -> FindClass -> ClassNotFoundException.
-///            Hook #12 (NtSetInformationFile, FilePositionInformation) + NtQueryInformationFile
-///            FilePositionInformation make the fake handles seekable, completing the file-handle
-///            contract for the JVM.
-///
-///   S2b (this spike): fake SEC_IMAGE section -> LoadLibraryExW of Z:\bin\*.dll straight from the
-///            fake file bytes, WITHOUT any kernel section. KEY INSIGHT: the LoadLibrary path is
-///            fully ntdll-export-driven (LdrLoadDll -> NtCreateFile/NtCreateSection/NtMapViewOfSection/
-///            NtQuerySection/NtClose); unlike kernelbase's CreateFileMappingW path (S3a deviation),
-///            nothing bypasses ntdll, so a FABRICATED section handle 0x52000000|n is never handed
-///            to the real kernel. Hook #13 (NtQuerySection, SectionImageInformation/BasicInformation
-///            for IsImage sections) + NtCreateSection/NtMapViewOfSection/NtUnmapViewOfSection/
-///            NtClose branches:
-///              - NtCreateSection(fake file, SEC_IMAGE): PURE fake section (PE headers parsed and
-///                cached), no kernel call. Non-SEC_IMAGE keeps the verified REAL-anonymous-section
-///                data path.
-///              - NtMapViewOfSection(fake image section): manual PE layout - VirtualAlloc
-///                (requested base or NULL, SizeOfImage, RESERVE|COMMIT, PAGE_EXECUTE_READWRITE;
-///                requested-base failure -> STATUS_INVALID_IMAGE_BASE) + header copy + per-section
-///                copy with zero-fill (VirtualSize > raw). No kernel call; the loader then does
-///                relocation/imports/DllMain against OUR memory exactly as for a real SEC_IMAGE.
-///              - NtUnmapViewOfSection(fake image base): VirtualFree(MEM_RELEASE).
-///              - NtClose(fake image section): table remove only (no real kernel handle).
-///            Loader three-map semantics (NULL -> != ImageBase -> unmap -> ImageBase retry ->
-///            conflict -> NULL) is served by the VirtualAlloc base dance, per runtime trace.
-///
-/// JIT safety (S3a, mandatory): our hooks are managed code entered from native ntdll stubs.
-/// Compiling a not-yet-JIT'd hook (or any managed call inside it) triggers the JIT, and the JIT
-/// itself calls ntdll (VirtualAlloc, file reads, ...) -> re-enters our hooks -> recursion/stack
-/// overflow. Mechanism (4 parts, all applied):
-///   1. Thread-static suppression flag: every hook entry's first line is
-///      `if (_suppressHooks > 0) return Trampoline(...)` — while suppressed, pass straight through.
-///   2. Every hook body runs inside a `_suppressHooks++ / try / finally _suppressHooks--` scope
-///      (whole-body scope = superset of per-call scopes; zero gap between entry check and scope).
-///   3. All hook methods are compiled up front via RuntimeHelpers.PrepareMethod BEFORE any
-///      detour is installed, so entering a hook never triggers JIT (JIT mode only).
-///   4. TieredCompilation is disabled (runtimeconfig System.Runtime.TieredCompilation=false,
-///      plus AppContext.SetSwitch in Main) so every method compiles once to its final form and no
-///      background recompilation can JIT on a hooked stack.
-///
-/// DETOUR MECHANISM (Phase 3): 修改后 MinHook.NET(纯托管 MinHook 移植)把 ntdll 函数 prologue
-/// patch 到 native 守卫 stub 库(sfmc_hooks_shared, 见 native_hooks/)。stub 只做三件事:
-///   Stub_NtCreateFile(...) {
-///       if (IsSuppressHooks() > 0) return Orig_NtCreateFile(...);  // 守卫 -> trampoline
-///       IncrSuppressHooks();                                        // native 自动 ++
-///       NTSTATUS r = Managed_NtCreateFile(...);                    // Reverse P/Invoke -> 托管回调
-///       DecSuppressHooks();                                         // native 自动 --
-///       return r;
-///   }
-/// - _suppressHooks 是 native thread-static 计数器: 托管回调(及其中间 JIT/File.Exists 等任何
-///   ntdll 调用)执行期间同线程 > 0 -> 再入任何 stub 直接走 Orig trampoline -> 零递归, 与旧
-///   托管 [ThreadStatic] 守卫等价但更快(原生层第一行判断)。
-/// - Orig_* 由 MinHook.NET CreateHook(IntPtr target, IntPtr nativeDetour) 返回的 trampoline 地址
-///   填充(新增原生重载, 见 third_party\Minhook.NET\MinHook.NET\HookEngine.cs MODIFIED 注释);
-///   托管侧同时用该地址生成 pass-through 委托(_orig*), 供回调内非 Z: 路径透传。
-/// - 托管业务仍是 [UnmanagedCallersOnly] 静态方法(经 native 桥进入, 无 delegate thunk;
-///   AOT 安全: UnmanagedCallersOnly + LibraryImport + delegate* 函数指针, 无反射)。
-/// - 与旧 delegate detour 对比: 托管 hook 方法不再被 GetFunctionPointerForDelegate 包装,
-///   hook 安装 = CreateHook(ntdllExport, Stub_* 地址), 与 MonoMod compileMethod JitHook 的
-///   fail-fast 结构上仍不可能(MinHook 无托管 JIT hook)。
+/// Redirects JVM file operations through native hooks, serving archive data and adjacent JDK files.
 /// </summary>
 internal static partial class FakeFileSystem
 {
@@ -111,13 +17,8 @@ internal static partial class FakeFileSystem
     [ThreadStatic]
     private static int _suppressHooks;
 
-    // ---- PHASE17: hook 日志降噪开关 ----
-    // 默认关闭: hook 热路径 per-call 日志 (FAKE/NOT_FOUND 等) 只在 VerboseHooks=true 时打印,
-    // 关键事件 ([hooks]/[jit-safety]/[prejit]/[shutdown]) 与错误路径 (INVALID_INFO_CLASS/
-    // threw/EXCEPTION/failed/BUFFER_OVERFLOW/parse FAILED) 始终打印。置位: Init() 开头读
-    // 环境变量 SFMC_VERBOSE_HOOKS (=1/true 开启), 早于任何 detour 生效 —— 热路径检查是
-    // 纯字段读 + 分支, 零分配零锁, 不触发 JIT (AOT 模式编译期常量折叠)。
-    private static bool s_verboseHooks;
+    private static bool s_verboseHooks = false;
+    private static bool s_imageDiagnostics;
 
     private static bool VerboseHooks => s_verboseHooks;
 
@@ -156,11 +57,9 @@ internal static partial class FakeFileSystem
     private const int STATUS_INVALID_IMAGE_FORMAT = unchecked((int)0xC000007B);
     private const int STATUS_INVALID_IMAGE_BASE = unchecked((int)0xC0000090);
     private const int STATUS_UNSUCCESSFUL = unchecked((int)0xC0000001);
-    // PHASE9: 目录枚举状态 (NtQueryDirectoryFile; FindNextFileW 依赖 NO_MORE_FILES)
     private const int STATUS_NO_MORE_FILES = unchecked((int)0x80000006);
     private const int STATUS_BUFFER_OVERFLOW = unchecked((int)0x80000005);
 
-    // ---- PHASE18: natives 虚拟可写区 (Z:\cache\natives\) 状态码 ----
     private const int STATUS_ACCESS_DENIED = unchecked((int)0xC0000022);
     private const int STATUS_SHARING_VIOLATION = unchecked((int)0xC0000043);
     private const int STATUS_OBJECT_NAME_COLLISION = unchecked((int)0xC0000035);
@@ -176,13 +75,7 @@ internal static partial class FakeFileSystem
 
     // ---- S2b: SEC_IMAGE + VirtualAlloc flags ----
     private const uint SEC_IMAGE = 0x1000000u;
-    // JVM jimage 映射 lib\modules 时带的"镜像无执行"标志 (JDK 25 W^X 加固)。
-    // 匿名 REAL section 保留/剥离该标志均被内核镜像语义拒绝 (run12 证据: create 0xC00000F4
-    // INVALID_IMAGE_NOT_MZ / map 0xC0000022·0xC000001F) —— 该标志走假 DATA section (见
-    // Hook_NtCreateSection), 完全绕开内核 section 语义。
     private const uint SEC_IMAGE_NO_EXECUTE = 0x8000000u;
-    // 25H2 内核契约 (run12 最小复现): 匿名 section 必须带 SEC_IMAGE_NO_EXECUTE, 否则内核按
-    // 镜像语义拒绝 (0xC00000F4 INVALID_IMAGE_NOT_MZ); SEC_COMMIT 需剥离 (组合同样被拒)。
     private const uint MEM_RESERVE = 0x2000u;
     private const uint MEM_COMMIT = 0x1000u;
     private const uint MEM_RELEASE = 0x8000u;
@@ -193,67 +86,12 @@ internal static partial class FakeFileSystem
     private const int MapKindData = 1;
     private const int MapKindImage = 2;
 
-    // ---- real disk alias roots (回退, 仅无容器调试) ----
-    // 全部 exe 旁相对 (AppContext.BaseDirectory 运行时动态获取), 无任何硬编码绝对路径。
-    // static readonly 字段: 类初始化发生在任何 detour 安装之前 (WarmupTeardown 首次触达),
-    // 故 hook 栈上读取它们无 JIT 风险 (Path.Combine 2 参重载已由 McLaunch.Warmup 预热)。
-    // 磁盘 JDK 树根: <exe>\jdk\  (Z:\bin\java.dll -> <exe>\jdk\bin\java.dll;
-    //  Z:\openjdk\... 顶层段剥除 -> <exe>\jdk\...)
+    // The adjacent JDK is the fallback when the appended container is unavailable.
     private static readonly string JdkRoot = Path.Combine(AppContext.BaseDirectory, "jdk");
-    // 磁盘 MC 数据树根: <exe>\Minecraft\  (Z:\minecraft\... -> <exe>\Minecraft\...,
-    //  PHASE13 换层: minecraft 顶层 = .minecraft 内容, 无 .minecraft 中间段)
-    private static readonly string McDataRoot = Path.Combine(AppContext.BaseDirectory, "Minecraft");
+    public static readonly string CacheRoot = Path.Combine(AppContext.BaseDirectory, "cache");
 
-    // ---- lib\modules 已去物化 (PHASE16, 详见 PHASE16-ZERODISK-FINAL.md) ----
-    // PHASE15 曾断言 "kernelbase 走 direct-syscall, lib\modules 必须物化", 依据是 S3a 时代
-    // 注释 —— PHASE12 cdb 反汇编 + PHASE16 源码/反汇编/运行日志三重实测已推翻:
-    //   1) 源码 (jdk-25+25 osSupport_windows.cpp): map_memory = CreateFileA -> CreateFileMappingA
-    //      -> MapViewOfFileEx (全 kernelbase API, 按名重开文件); openReadOnly = CRT _open ->
-    //      CreateFileW; read = ReadFile。
-    //   2) 反汇编 (本地 jimage.dll, 容器实际二进制, 带符号): osSupport::map_memory 反汇编确认
-    //      _imp_CreateFileA / _imp_CreateFileMappingA / _imp_MapViewOfFileEx / _imp_CloseHandle×2。
-    //      PHASE12: kernelbase CreateFileInternal->_imp_NtCreateFile、CreateFileMappingW->
-    //      _imp_NtCreateSection、MapViewOfFileEx->_imp_NtMapViewOfSection —— 全经 IAT, 零 direct syscall。
-    //   3) 运行日志 (run12-container-d6.log): [CreateFileW] Z: -> real 'Z:\lib\modules' (kernelbase
-    //      hook 命中) + [NtCreateFile] REAL modules '\??\Z:\lib\modules' (ntdll hook 命中)。
-    // 结论: jimage 打开+映射链完全在 hook 面内, 假句柄 + 假 DATA section 即可服务
-    // (与 MC 数据树 jar 同机制), 真实文件物化无必要。ModulesRealPath 恒 null, 相关特判失效。
-    // 下方 MaterializeModulesFile 保留为历史工具 (不再被调用); conf 树物化另见
-    // GetOrMaterializeConfFile (PHASE16 阶段1 一并移除)。
-    /// <summary>临时物化/提取根: <exe>\game\cache (gameDir 内统一管理, 退出时清理)。</summary>
-    public static readonly string CacheRoot = Path.Combine(AppContext.BaseDirectory, "game", "cache");
-
-    public static string? ModulesRealPath;
-
-    public static void MaterializeModulesFile()
-    {
-        if (!Container.Active) { return; }
-        string key = Container.JdkPrefix + "/lib/modules";
-        if (!Container.HasEntry(key)) { return; }
-        string dir = Path.Combine(CacheRoot, "modules");
-        Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "modules");
-        long len = Container.GetLength(key);
-        if (!File.Exists(path) || new FileInfo(path).Length != len)
-        {
-            byte[] data = Container.ReadAllBytes(key);
-            File.WriteAllBytes(path, data);
-            Console.WriteLine($"[prejit] materialized modules file: {path} ({data.Length} B)");
-        }
-        else
-        {
-            Console.WriteLine($"[prejit] modules file exists: {path} ({len} B)");
-        }
-        ModulesRealPath = path;
-    }
-
-    // ---- JDK conf 树物化 (run12): JVM 的 java.io.FileInputStream (Security.loadMaster 读
-    // conf\security\java.security 等) 走 kernelbase CreateFileW direct-syscall, 完全绕过 ntdll
-    // hook —— 假句柄方案对这类打开无效。预热期把容器 jdkPrefix/conf/** 物化到
-    // <gameDir>\cache\modules\conf\, 再以托管 detour hook kernelbase!CreateFileW 重写路径。
     private static readonly ConcurrentDictionary<string, string> ConfMaterialized = new(StringComparer.Ordinal);
 
-    /// <summary>容器键 (jdkPrefix/conf/...) -> 真实物化路径 (win32 形式, CreateFileW 用)。</summary>
     public static string GetOrMaterializeConfFile(string key)
     {
         if (ConfMaterialized.TryGetValue(key, out string? cached)) { return cached; }
@@ -282,16 +120,12 @@ internal static partial class FakeFileSystem
     private delegate int D_NtReadFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr buffer, uint length, IntPtr byteOffset, IntPtr key);
 
-    // PHASE18 (第 17 个钩子): NtWriteFile —— natives 虚拟写 (签名与 NtReadFile 一致)。
     private delegate int D_NtWriteFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr buffer, uint length, IntPtr byteOffset, IntPtr key);
 
-    // PHASE18 (第 18 个钩子): NtLockFile —— NativeLibrariesBootstrap.tryLock
-    // (FileChannelImpl.tryLock -> FileDispatcherImpl.lock0 -> LockFile -> NtLockFile)。
     private delegate int D_NtLockFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr byteOffset, IntPtr length, uint key, byte failImmediately, byte exclusiveLock);
 
-    // PHASE18 (第 19 个钩子): NtUnlockFile —— FileLock.release / channel close 解锁。
     private delegate int D_NtUnlockFile(IntPtr fileHandle, out IO_STATUS_BLOCK ioStatus,
         IntPtr byteOffset, IntPtr length, uint key);
 
@@ -329,28 +163,18 @@ internal static partial class FakeFileSystem
     private delegate int D_NtQuerySection(IntPtr sectionHandle, int sectionInformationClass, IntPtr sectionInformation,
         UIntPtr sectionInformationLength, IntPtr returnLength);
 
-    // PHASE9 (registry 修复): NtQueryDirectoryFile —— FindFirstFileW/FindNextFileW 核心
-    // (JDK25 WindowsLinkSupport.getRealPath 逐组件目录枚举依赖)。BOOLEAN 用 byte
-    // (1 字节原生类型; bool 是 4 字节, marshaling 会错位)。
     private delegate int D_NtQueryDirectoryFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr fileInformation, uint length, int fileInformationClass,
         byte returnSingleEntry, IntPtr fileNamePtr, byte restartScan);
 
-    // PHASE9 (续): NtQueryDirectoryFileEx —— Win11 25H2 kernelbase FindFirstFileExW 走这个
-    // 新 API。无 ReturnSingleEntry/RestartScan, 用 ULONG QueryFlags
-    // (SL_RESTART_SCAN=1, SL_RETURN_SINGLE_ENTRY=2, SL_INDEX_SPECIFIED=4)。
     private delegate int D_NtQueryDirectoryFileEx(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr fileInformation, uint length, int fileInformationClass,
         uint queryFlags, IntPtr fileNamePtr);
 
-    // PHASE16: NtDuplicateObject —— kernelbase!DuplicateHandle 的唯一系统调用 (IAT,
-    // cdb 反汇编确认)。JDK 25 FileChannelImpl.map -> duplicateForMapping 复制句柄。
     private delegate int D_NtDuplicateObject(IntPtr sourceProcessHandle, IntPtr sourceHandle,
         IntPtr targetProcessHandle, out IntPtr targetHandle, uint desiredAccess, uint handleAttributes, uint options);
 
     // ---- original function pointers (trampolines) ----
-    // Phase 3: 由修改后 MinHook.NET CreateHook(IntPtr, IntPtr) 返回的 trampoline 地址生成的
-    // pass-through 委托(托管回调内非 Z: 路径透传; native stub 的 Orig 用同一地址)。
     private static D_NtCreateFile? _origNtCreateFile;
     private static D_NtOpenFile? _origNtOpenFile;
     private static D_NtReadFile? _origNtReadFile;
@@ -389,24 +213,17 @@ internal static partial class FakeFileSystem
         public int Pos;
         public int ReadCount;
         public string Name = "";
-        // PHASE9 (registry 修复): 目录假句柄支持 —— FindFirstFileW 打开 Z: 目录时返回
-        // IsDir 假句柄; NtQueryDirectoryFile 从 Real 真实目录枚举条目 (DirEntries 缓存)。
         public bool IsDir;
         public string Real = "";
-        // PHASE18: 句柄读写模式 —— 0 = 只读句柄 (服务 NtReadFile; NtWriteFile 拒绝),
-        // 1 = 可写句柄 (服务 NtWriteFile; NtReadFile 拒绝)。带写访问打开 -> 可写, 否则只读。
-        // 不允许边读边写: 同一句柄拒绝混合 (合理错误 STATUS_ACCESS_DENIED)。
         public int AccessMode;
         // PHASE18: 虚拟 natives 条目引用 (读写互斥计数记账; 非虚拟文件为 null)
         public VirtualEntry? VEntry;
-        // PHASE18: FileDispositionInformation 置位 (delete-on-close) —— 关闭时从虚拟表移除
         public bool DeleteOnClose;
-        public DirEntry[]? DirEntries;   // 已按 pattern 过滤的枚举缓存 (仅匹配项)
-        public string DirPattern = "";   // 缓存对应的 pattern
+        public DirEntry[]? DirEntries;
+        public string DirPattern = "";
         public int DirIndex;             // FindNextFileW 游标
     }
 
-    /// <summary>PHASE9: 单个目录条目快照 (NtQueryDirectoryFile 写记录用; 时间为 FILETIME)。</summary>
     private readonly struct DirEntry
     {
         public readonly string Name;
@@ -432,22 +249,14 @@ internal static partial class FakeFileSystem
     private static readonly ConcurrentDictionary<IntPtr, FakeFile> FakeHandles = new();
     private static int _handleCounter;
 
-    // ---- PHASE18: natives 虚拟可写区 (Z:\cache\natives\ 子树, 内存不落盘) ----
-    // 仅该子树可写; Z:\cache\ 其余与全部非 natives 路径保持只读 (容器/磁盘语义不变)。
-    // 读写互斥: OpenReadCount/OpenWriteCount 保证"写句柄未关闭时同文件读打开"合理失败;
-    // 顺序写->闭->读 (LoadLibrary) 允许。写增长经 EnsureBufferCapacity 就地 realloc
-    // (互斥保证无读者共享, realloc 安全; hook 热路径零托管数组)。
-    /// <summary>虚拟 natives 文件条目: 权威 NativeBuffer (可增长) + 打开计数 (读写互斥)。</summary>
     private sealed unsafe class VirtualEntry
     {
         public NativeBuffer Buf = new() { Data = null, Length = 0, Capacity = 0, RefCount = 1 };
-        public int OpenReadCount;   // 已打开只读句柄数 (写打开前必须为 0)
-        public int OpenWriteCount;  // 已打开可写句柄数 (读打开前必须为 0)
+        public int OpenReadCount;
+        public int OpenWriteCount;
     }
 
-    // 虚拟 natives 文件表: 规范化 rest 路径 ("cache\natives\java\openal32.dll") -> 条目
     private static readonly ConcurrentDictionary<string, VirtualEntry> VirtualFiles = new(StringComparer.OrdinalIgnoreCase);
-    // 虚拟 natives 目录表 ("cache\natives\jna" 等; "cache" 与 "cache\natives" 预置)
     private static readonly ConcurrentDictionary<string, byte> VirtualDirs = new(StringComparer.OrdinalIgnoreCase);
 
     static FakeFileSystem()
@@ -510,24 +319,15 @@ internal static partial class FakeFileSystem
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool VirtualFree(IntPtr lpAddress, nuint dwSize, uint dwFreeType);
 
-    // ---- detour layer (Phase 3: 修改后 MinHook.NET + native 守卫 stub 桥) ----
     // HookEngine: CreateHook(target, nativeDetour) -> Orig trampoline 地址(新增原生重载);
-    // EnableHook/DisableHook patch/restore 单个 hook 的 5 字节 prologue; Dispose() 全部禁用+释放。
-    // NOTE: EnableHook/DisableHook 挂起其他进程线程(MinHook.NET 设计)。Init 时 JVM 不存在、
-    // Shutdown 时 JVM 线程已停 -> 挂起窗口安全(与旧 delegate 版一致)。
     private static readonly HookEngine HookEngine = new();
     private static bool _engineActive;
-    // Keep the ORIG pass-through delegates alive (native stub 的 Orig 由 trampoline 地址填充,
-    // 托管回调内非 Z: 路径经此 delegate 调 trampoline; static 字段已持有, 列表是 belt-and-braces)。
     private static readonly List<Delegate> _hookDelegates = [];
     private static readonly object LogLock = new();
 
-    // ---- Phase 3: native 守卫 stub 库 (sfmc_hooks_shared) 绑定 ----
-    // 布局 = native_hooks/src/ntdll_hooks.h 的 SFMC_BINDINGS(26 个 8 字节指针, 顺序一致)。
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct SfmcBindings
     {
-        // 13 个托管回调 [UnmanagedCallersOnly] thunk 地址
         public IntPtr NtCreateFile;
         public IntPtr NtOpenFile;
         public IntPtr NtReadFile;
@@ -541,18 +341,12 @@ internal static partial class FakeFileSystem
         public IntPtr NtMapViewOfSection;
         public IntPtr NtUnmapViewOfSection;
         public IntPtr NtQuerySection;
-        // PHASE9: 第 14/15 个钩子 (FindFirstFileW/FindNextFileW 核心, 目录枚举; Ex 版供
-        // Win11 25H2 kernelbase 的 FindFirstFileExW)
         public IntPtr NtQueryDirectoryFile;
         public IntPtr NtQueryDirectoryFileEx;
-        // PHASE16: NtDuplicateObject (第 16 个钩子, JDK 25 FileChannelImpl.map 复制句柄)
         public IntPtr NtDuplicateObject;
-        // PHASE18 (第 17 个钩子): NtWriteFile —— natives 虚拟写 (Z:\cache\natives 可写区)
         public IntPtr NtWriteFile;
-        // PHASE18 (第 18/19 个钩子): NtLockFile/NtUnlockFile —— natives 虚拟锁 (tryLock 契约)
         public IntPtr NtLockFile;
         public IntPtr NtUnlockFile;
-        // 17 个 Orig trampoline (MinHook.NET CreateHook 返回)
         public IntPtr OrigNtCreateFile;
         public IntPtr OrigNtOpenFile;
         public IntPtr OrigNtReadFile;
@@ -569,18 +363,11 @@ internal static partial class FakeFileSystem
         public IntPtr OrigNtQueryDirectoryFile;
         public IntPtr OrigNtQueryDirectoryFileEx;
         public IntPtr OrigNtDuplicateObject;
-        // PHASE18 (第 17 个钩子): NtWriteFile 的 Orig trampoline
         public IntPtr OrigNtWriteFile;
-        // PHASE18 (第 18/19 个钩子): NtLockFile/NtUnlockFile 的 Orig trampoline
         public IntPtr OrigNtLockFile;
         public IntPtr OrigNtUnlockFile;
     }
 
-    // ---- PHASE11-AOT: native 守卫绑定 (AOT/JIT 双模式) ----
-    // JIT 模式: sfmc_hooks_shared.dll 动态加载, LibraryImport("sfmc_hooks_shared") 按名解析;
-    // NativeAOT 模式: sfmc_hooks_static.lib 经 <NativeLibrary> 静态链入 exe,
-    // LibraryImport("__Internal") 由 AOT 链接器直接解析符号 (零外部依赖)。
-    // 运行时分派: RuntimeFeature.IsDynamicCodeSupported == false 即 NativeAOT。
     private static readonly bool NativeAot = !RuntimeFeature.IsDynamicCodeSupported;
 
     [LibraryImport("sfmc_hooks_shared", EntryPoint = "SetCallbacks")]
@@ -592,11 +379,31 @@ internal static partial class FakeFileSystem
     [LibraryImport("sfmc_hooks_shared", EntryPoint = "IsSuppressHooks")]
     private static partial int NativeIsSuppressHooksShared();
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ImageQueryResult { public nuint Address; public nuint Length; public int Status; public uint ThreadId; public int ReturnedStatus; }
+    private static bool s_queryDiagnostics;
+    [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcSetQueryVmOriginal")]
+    private static partial void SetQueryVmOriginalShared(nint original);
+    [LibraryImport("__Internal", EntryPoint = "SfmcSetQueryVmOriginal")]
+    private static partial void SetQueryVmOriginalAot(nint original);
+    [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcSetImageQueryCompatibility")]
+    private static partial void SetImageQueryCompatibilityShared(int enabled);
+    [LibraryImport("__Internal", EntryPoint = "SfmcSetImageQueryCompatibility")]
+    private static partial void SetImageQueryCompatibilityAot(int enabled);
+    [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcGetQueryVmResults")]
+    private static unsafe partial uint GetQueryVmResultsShared(ImageQueryResult* results, uint capacity);
+    [LibraryImport("__Internal", EntryPoint = "SfmcGetQueryVmResults")]
+    private static unsafe partial uint GetQueryVmResultsAot(ImageQueryResult* results, uint capacity);
+
+    [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcSetConsoleOriginals")]
+    private static partial void SetConsoleOriginalsShared(nint writeFile, nint writeA, nint writeW);
+
+    [LibraryImport("__Internal", EntryPoint = "SfmcSetConsoleOriginals")]
+    private static partial void SetConsoleOriginalsAot(nint writeFile, nint writeA, nint writeW);
+
     [LibraryImport("__Internal", EntryPoint = "IsSuppressHooks")]
     private static partial int NativeIsSuppressHooksAot();
 
-    // SfmcGetExport: 按名取 Stub_* 地址 (AOT: 静态链接符号; JIT: shared dll 导出表)。
-    // 静态链接下符号不在 exe 导出表, NativeLibrary.GetExport 不可用 —— 这是唯一入口。
     [LibraryImport("sfmc_hooks_shared", EntryPoint = "SfmcGetExport", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint NativeGetExportShared(string name);
 
@@ -612,40 +419,46 @@ internal static partial class FakeFileSystem
     private static nint NativeGetExport(string name)
         => NativeAot ? NativeGetExportAot(name) : NativeGetExportShared(name);
 
+    public static unsafe void LogImageQueries()
+    {
+        if (!s_queryDiagnostics) { return; }
+        ImageQueryResult* results = stackalloc ImageQueryResult[32];
+        uint count = NativeAot ? GetQueryVmResultsAot(results, 32) : GetQueryVmResultsShared(results, 32);
+        Log($"[image-diag] NtQueryVirtualMemory class=14 results={count} (max=32, active virtual image bases only)");
+        for (int i = 0; i < count; i++)
+        {
+            ImageQueryResult item = results[i];
+            Log($"[image-diag] NtQueryVirtualMemory base=0x{item.Address:X} length={item.Length} status=0x{item.Status:X8} returned=0x{item.ReturnedStatus:X8} thread={item.ThreadId}");
+        }
+    }
+
     // ------------------------------------------------------------------ init
 
     public static unsafe void Init()
     {
         if (_origNtCreateFile != null) { return; } // already initialized
 
-        // PHASE17: hook 日志降噪 —— 在任何 detour 生效前读取 verbose 开关 (幂等, 重复 Init 不重读)。
-        s_verboseHooks = string.Equals(Environment.GetEnvironmentVariable("SFMC_VERBOSE_HOOKS"),
-            "1", StringComparison.OrdinalIgnoreCase);
-
+        // s_verboseHooks = string.Equals(Environment.GetEnvironmentVariable("SFMC_VERBOSE_HOOKS"),
+        //     "1", StringComparison.OrdinalIgnoreCase);
+        //s_imageDiagnostics = string.Equals(Environment.GetEnvironmentVariable("SFMC_IMAGE_DIAGNOSTICS"), "1", StringComparison.Ordinal);
+        s_imageDiagnostics = true;
+        Log($"init: OS={RuntimeInformation.OSDescription}, architecture={RuntimeInformation.ProcessArchitecture}, AOT={NativeAot}, imageDiagnostics={s_imageDiagnostics}");
+        Log("init: checking native structure layouts");
         DebugHelpers.AssertLayouts();
+        Log("init: native structure layouts verified");
 
         // JIT safety part 3: compile every hook method to its final form BEFORE installing any
         // detour. With TieredCompilation disabled (runtimeconfig) this is a full-optimization
         // compilation, so the moment the first ntdll call enters a hook, no JIT can run on the
         // hooked stack (JIT -> ntdll -> hook -> JIT recursion is the crash we are preventing).
-        // PHASE11-AOT: NativeAOT 无 JIT —— 方法已全量编译, 反射预热无意义, 跳过。
         if (!NativeAot) { PrepareHooks(); }
+        Log($"init: managed hook preparation {(NativeAot ? "skipped (NativeAOT)" : "complete")}");
 
         var ntdll = NativeLibrary.Load("ntdll.dll");
+        Log($"init: ntdll loaded at 0x{ntdll:X}; creating disabled hooks");
 
         // NOTE (Phase 3 / native stub switch): the MinHook.NET delegate-detour path is GONE.
-        // 托管 hook 不再经 Marshal.GetFunctionPointerForDelegate 包装; detour 目标是 native lib
-        // 的守卫 stub(Stub_*), 由修改后 MinHook.NET 的 CreateHook(IntPtr, IntPtr) 原生重载安装,
-        // 返回 Orig trampoline 地址。托管业务逻辑在 [UnmanagedCallersOnly] 回调中, 经 stub 桥调用。
-        // 旧 WarmupThunks 问题的等价物已不存在: 回调首次被 NATIVE 入口触发时经合法
-        // unmanaged->managed 过渡(JVM 线程处于 preemptive 模式), 且回调内 JIT 由 native
-        // _suppressHooks 守卫兜底(见类文档)。
 
-        // 全量 hook 集(9 S2a + 4 S3a/S2b): 文件句柄层(NtCreateFile..NtSetInformationFile) +
-        // 内存映射层(NtCreateSection/NtMapViewOfSection/NtUnmapViewOfSection/NtQuerySection)。
-        // Phase 3: native 守卫 stub 库加载。PHASE11-AOT: JIT 模式加载 shared dll (csproj 后置拷贝
-        // 到输出目录, 显式绝对路径不依赖进程 CWD); NativeAOT 模式 sfmc_hooks_static.lib 已静态
-        // 链入 exe, 无任何外部 dll —— 符号经 __Internal 直接解析。
         nint hHooks = IntPtr.Zero;
         if (!NativeAot)
         {
@@ -656,16 +469,15 @@ internal static partial class FakeFileSystem
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException($"无法加载 native 守卫 stub 库 {hookLibPath} (Phase 3):\n{ex}");
+                throw new InvalidOperationException($"Failed to load native hook library {hookLibPath} (Phase 3):\n{ex}");
             }
-            Log($"[hooks] native lib sfmc_hooks_shared loaded @0x{hHooks.ToInt64():X}");
+            Log($"native lib sfmc_hooks_shared loaded @0x{hHooks.ToInt64():X}");
         }
         else
         {
-            Log("[hooks] NativeAOT: sfmc_hooks_static.lib 静态链接, 符号经 __Internal 解析 (零外部依赖)");
+            Log("NativeAOT: statically linked sfmc_hooks_static.lib; using __Internal symbols");
         }
 
-        // 组装一次性绑定: 13 托管回调 + 13 Orig trampoline(全量安装)。
         SfmcBindings b = default;
 
         // ---- S2a: file-handle layer (create/open/read/close/query/seek) ----
@@ -701,35 +513,31 @@ internal static partial class FakeFileSystem
         // ---- PHASE9 (registry 修复): directory enumeration (FindFirstFileW/FindNextFileW) ----
         b.NtQueryDirectoryFile = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IO_STATUS_BLOCK*, IntPtr, uint, int, byte, IntPtr, byte, int>)&Managed_NtQueryDirectoryFile;
         b.OrigNtQueryDirectoryFile = InstallNativeHook(ntdll, hHooks, "NtQueryDirectoryFile", out _origNtQueryDirectoryFile);
-        b.NtQueryDirectoryFileEx = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IO_STATUS_BLOCK*, IntPtr, uint, int, uint, IntPtr, int>)&Managed_NtQueryDirectoryFileEx;
-        b.OrigNtQueryDirectoryFileEx = InstallNativeHook(ntdll, hHooks, "NtQueryDirectoryFileEx", out _origNtQueryDirectoryFileEx);
+try
+{
+    b.NtQueryDirectoryFileEx = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IO_STATUS_BLOCK*, IntPtr, uint, int, uint, IntPtr, int>)&Managed_NtQueryDirectoryFileEx;
+    b.OrigNtQueryDirectoryFileEx = InstallNativeHook(ntdll, hHooks, "NtQueryDirectoryFileEx", out _origNtQueryDirectoryFileEx);
+}
+catch (EntryPointNotFoundException)
+{
+    Logger.Warn("NtQueryDirectoryFileEx is unavailable; skipping this hook");
+    b.NtQueryDirectoryFileEx = IntPtr.Zero;
+    b.OrigNtQueryDirectoryFileEx = IntPtr.Zero;
+    _origNtQueryDirectoryFileEx = null;  // 对应字段要允许为 null
+}
 
-        // ---- PHASE16 (第 16 个钩子): NtDuplicateObject —— JDK 25 FileChannelImpl.map ->
-        // duplicateForMapping 复制句柄; kernelbase!DuplicateHandle 经 IAT 调本函数 (cdb 反汇编)。
-        // 假文件句柄必须可复制, 否则 jimage BasicImageReader 抛 "句柄无效" (patch-module 实测)。
         b.NtDuplicateObject = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, uint, uint, uint, int>)&Managed_NtDuplicateObject;
         b.OrigNtDuplicateObject = InstallNativeHook(ntdll, hHooks, "NtDuplicateObject", out _origNtDuplicateObject);
 
-        // ---- PHASE18 (第 17 个钩子): NtWriteFile —— natives 虚拟写 (Z:\cache\natives 可写区)。
-        // JVM 提取链 (JNA jna.tmpdir / LWJGL SharedLibraryExtractPath / Netty workdir) 经
-        // kernelbase WriteFile -> IAT NtWriteFile; 只服务可写 natives 假句柄 (托管侧按
-        // AccessMode 分流), 只读/目录假句柄回 STATUS_ACCESS_DENIED (合理失败), 其余放行。----
         b.NtWriteFile = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IO_STATUS_BLOCK*, IntPtr, uint, IntPtr, IntPtr, int>)&Managed_NtWriteFile;
         b.OrigNtWriteFile = InstallNativeHook(ntdll, hHooks, "NtWriteFile", out _origNtWriteFile);
 
-        // ---- PHASE18 (第 18/19 个钩子): NtLockFile/NtUnlockFile —— NativeLibrariesBootstrap
         // tryLock 契约 (FileKey.init 已服务后, lock0 -> LockFile -> NtLockFile 必须成功;
-        // release -> UnlockFile -> NtUnlockFile)。虚拟 natives 文件授予锁 (单进程内无竞争,
-        // 跨进程不可见, 空操作即正确语义)。----
         b.NtLockFile = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, IO_STATUS_BLOCK*, IntPtr, IntPtr, uint, byte, byte, int>)&Managed_NtLockFile;
         b.OrigNtLockFile = InstallNativeHook(ntdll, hHooks, "NtLockFile", out _origNtLockFile);
         b.NtUnlockFile = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IO_STATUS_BLOCK*, IntPtr, IntPtr, uint, int>)&Managed_NtUnlockFile;
         b.OrigNtUnlockFile = InstallNativeHook(ntdll, hHooks, "NtUnlockFile", out _origNtUnlockFile);
 
-        // run12: kernelbase!CreateFileW 托管 detour —— JVM 的 java.io.FileInputStream 走
-        // kernelbase direct-syscall 绕过 ntdll hook; 用 MinHook 原生重载直接挂 CreateFileW
-        // 导出 ([UnmanagedCallersOnly] 回调自管理 _suppressHooks, 不经 native 守卫 stub)。
-        // 仅对 Z: 的 JDK conf 路径重写为物化真实文件, 其余原样放行。
         {
             nint kernelbase = NativeLibrary.Load("kernelbase.dll");
             nint cwfTarget = NativeLibrary.GetExport(kernelbase, "CreateFileW");
@@ -737,42 +545,62 @@ internal static partial class FakeFileSystem
             nint cwfOrig = HookEngine.CreateHook(cwfTarget, cwfStub);
             _origCreateFileW = Marshal.GetDelegateForFunctionPointer<D_CreateFileW>(cwfOrig);
             _hookDelegates.Add(_origCreateFileW);
-            Log($"[hooks] CreateFileW @ 0x{cwfTarget:X} -> hooked (managed detour, orig trampoline 0x{cwfOrig:X})");
+            Log($"CreateFileW @ 0x{cwfTarget:X} -> hooked (managed detour, orig trampoline 0x{cwfOrig:X})");
         }
 
-        // Phase 3: 一次注册全部绑定(回调 + Orig), 必须在 EnableHooks 之前
         if (NativeSetCallbacks(&b) != 0)
         {
             throw new InvalidOperationException("SetCallbacks 注册失败 (native sfmc_hooks_shared)");
         }
-        Log($"[hooks] SetCallbacks ok: 19 callbacks + 19 origs registered");
+        Log($"SetCallbacks ok: 19 callbacks + 19 origs registered");
 
-        // 修改后 MinHook.NET: CreateHook 只建 trampoline(未 patch); EnableHooks 应用全部
-        // prologue patch(delegate + 原生两个映射)。安全窗口同旧版(JVM 尚不存在)。
+        string? compatibilityOption = Environment.GetEnvironmentVariable("SFMC_IMAGE_QUERY_COMPAT");
+        bool imageQueryCompatibility = compatibilityOption == "1" ||
+            (compatibilityOption != "0" && OperatingSystem.IsWindows() && Environment.OSVersion.Version.Build == 26100);
+        s_queryDiagnostics = imageQueryCompatibility || Environment.GetEnvironmentVariable("SFMC_QUERY_DIAGNOSTICS") == "1";
+        if (s_queryDiagnostics)
+        {
+            nint stub = NativeAot ? NativeGetExport("Stub_NtQueryVirtualMemory") : NativeLibrary.GetExport(hHooks, "Stub_NtQueryVirtualMemory");
+            if (stub == IntPtr.Zero) { throw new EntryPointNotFoundException("Stub_NtQueryVirtualMemory"); }
+            nint original = HookEngine.CreateHook(NativeLibrary.GetExport(ntdll, "NtQueryVirtualMemory"), stub);
+            if (NativeAot) { SetQueryVmOriginalAot(original); SetImageQueryCompatibilityAot(imageQueryCompatibility ? 1 : 0); }
+            else { SetQueryVmOriginalShared(original); SetImageQueryCompatibilityShared(imageQueryCompatibility ? 1 : 0); }
+            if (imageQueryCompatibility)
+            {
+                Logger.Warn("Experimental virtual image compatibility enabled: class 14 type 0 extensions are reported empty after STATUS_NOT_MAPPED_VIEW; CFG/SCP metadata may be omitted. Set SFMC_IMAGE_QUERY_COMPAT=0 to disable.");
+            }
+            else { Log("Image query diagnostics enabled (pass-through)"); }
+        }
+        if (Logger.NeedsConsoleTranslation)
+        {
+            nint kernel32 = NativeLibrary.Load("kernel32.dll");
+            nint Stub(string name) => NativeAot ? NativeGetExport(name) : NativeLibrary.GetExport(hHooks, name);
+            nint writeFile = HookEngine.CreateHook(NativeLibrary.GetExport(kernel32, "WriteFile"), Stub("Stub_ConsoleWriteFile"));
+            nint writeA = HookEngine.CreateHook(NativeLibrary.GetExport(kernel32, "WriteConsoleA"), Stub("Stub_ConsoleWriteA"));
+            nint writeW = HookEngine.CreateHook(NativeLibrary.GetExport(kernel32, "WriteConsoleW"), Stub("Stub_ConsoleWriteW"));
+            if (NativeAot) { SetConsoleOriginalsAot(writeFile, writeA, writeW); }
+            else { SetConsoleOriginalsShared(writeFile, writeA, writeW); }
+            Log("Legacy console ANSI color translation enabled");
+        }
         HookEngine.EnableHooks();
         _engineActive = true;
-        Log($"[hooks] 11 S2a + 4 S3a/S2b + 1 PHASE16 (NtDuplicateObject) + 1 PHASE18 (NtWriteFile) + 2 PHASE18 (NtLockFile/NtUnlockFile) native-stub detours enabled on ntdll (suppress={NativeIsSuppressHooks()})");
+        Log($"11 S2a + 4 S3a/S2b + 1 PHASE16 (NtDuplicateObject) + 1 PHASE18 (NtWriteFile) + 2 PHASE18 (NtLockFile/NtUnlockFile) native-stub detours enabled on ntdll (suppress={NativeIsSuppressHooks()})");
     }
 
-    /// <summary>
-    /// Phase 3: 安装单个 hook —— 修改后 MinHook.NET CreateHook(ntdllExport, Stub_* 地址)
-    /// 原生 detour 重载: 生成 trampoline(Orig)并返回其地址; 同时生成托管 pass-through 委托。
-    /// </summary>
     private static unsafe IntPtr InstallNativeHook<T>(nint ntdll, nint hHooks, string name, [NotNull] out T? orig) where T : Delegate
     {
         nint target = NativeLibrary.GetExport(ntdll, name);
         // PHASE11-AOT: AOT 模式符号从静态链接库按名解析 (SfmcGetExport -> __Internal);
-        // JIT 模式从 shared dll 导出表解析。静态链接符号不在 exe 导出表, GetExport 不可用。
         nint stub = NativeAot ? NativeGetExport("Stub_" + name) : NativeLibrary.GetExport(hHooks, "Stub_" + name);
         if (stub == IntPtr.Zero)
         {
             throw new InvalidOperationException($"Stub_{name} 解析失败 (AOT={NativeAot}, hHooks=0x{hHooks.ToInt64():X})");
         }
-        Log($"[hooks] {name}: export 0x{target:X}, native stub 0x{stub:X}");
+        Log($"{name}: export 0x{target:X}, native stub 0x{stub:X}");
         nint origPtr = HookEngine.CreateHook((IntPtr)target, (IntPtr)stub); // MODIFIED MinHook.NET: 原生 detour 重载
         orig = Marshal.GetDelegateForFunctionPointer<T>(origPtr);
         _hookDelegates.Add(orig);
-        Log($"[hooks] {name} @ 0x{target:X} -> hooked (orig trampoline 0x{origPtr:X})");
+        Log($"{name} @ 0x{target:X} -> hooked (orig trampoline 0x{origPtr:X})");
         return origPtr;
     }
 
@@ -782,8 +610,6 @@ internal static partial class FakeFileSystem
     /// </summary>
     private static void PrepareHooks()
     {
-        // PHASE11-AOT: NativeAOT 无 JIT —— 全部方法编译期已生成, 反射预热 (GetMethod + 
-        // PrepareMethod) 无意义且触发 AOT 反射告警, 直接跳过。
         if (NativeAot) { return; }
         string[] hookNames =
         [
@@ -793,7 +619,6 @@ internal static partial class FakeFileSystem
             nameof(Hook_NtMapViewOfSection), nameof(Hook_NtUnmapViewOfSection), nameof(Hook_NtQuerySection),
             nameof(Hook_NtQueryDirectoryFile),
             nameof(Hook_NtDuplicateObject),
-            // Phase 3: [UnmanagedCallersOnly] 桥方法(首次 NATIVE 入口不得触发 JIT)
             nameof(Managed_NtCreateFile), nameof(Managed_NtOpenFile), nameof(Managed_NtReadFile), nameof(Managed_NtClose),
             nameof(Managed_NtQueryInformationFile), nameof(Managed_NtQueryAttributesFile), nameof(Managed_NtQueryFullAttributesFile),
             nameof(Managed_NtQueryVolumeInformationFile), nameof(Managed_NtSetInformationFile), nameof(Managed_NtCreateSection),
@@ -801,20 +626,16 @@ internal static partial class FakeFileSystem
             nameof(Managed_NtQueryDirectoryFile), nameof(Managed_NtQueryDirectoryFileEx),
             nameof(Hook_NtQueryDirectoryFileEx),
             nameof(Managed_NtDuplicateObject),
-            // PHASE18 (第 17 个钩子) + 虚拟 natives 写区辅助 (钩子内首调不得触发 JIT)
             nameof(Hook_NtWriteFile), nameof(Managed_NtWriteFile),
             nameof(Hook_NtLockFile), nameof(Managed_NtLockFile),
             nameof(Hook_NtUnlockFile), nameof(Managed_NtUnlockFile),
             nameof(Hook_VirtualOpen), nameof(IsVirtualPath), nameof(IsVirtualReal), nameof(HasWriteAccess),
             nameof(GetOrCreateVirtualEntry), nameof(CreateVirtualFile), nameof(EnsureBufferCapacity),
             nameof(SetVirtualLength), nameof(EnsureVirtualAncestors),
-            // PHASE9: 目录枚举辅助(钩子内首调不得触发 JIT)
             nameof(ServeDirectoryQuery), nameof(EnsureDirEntries), nameof(MatchesPattern),
             nameof(WildcardMatch), nameof(StatEntry), nameof(WriteDirRecord), nameof(ReadUnicodeString),
             // S2b helpers called from hooks (PE parse / image layout / SII fill) - compiled up front
             nameof(TryParsePe), nameof(MapImageIntoMemory), nameof(FillSectionImageInfo), nameof(MakeFakeSectionHandle),
-            // run12: kernelbase CreateFileW 托管 detour (JVM FileInputStream 走 direct-syscall,
-            // 绕过 ntdll hook —— conf 文件重写为物化真实路径)
             nameof(Managed_CreateFileW), nameof(Hook_CreateFileW), nameof(GetOrMaterializeConfFile), nameof(MaterializeConfTree),
         ];
         foreach (string n in hookNames)
@@ -822,16 +643,11 @@ internal static partial class FakeFileSystem
             MethodInfo m = typeof(FakeFileSystem).GetMethod(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
                 ?? throw new InvalidOperationException($"PrepareHooks: {n} not found");
             RuntimeHelpers.PrepareMethod(m.MethodHandle);
-            Log($"[jit-safety] prepared {n}");
+            Log($"prepared {n}");
         }
     }
 
     // ------------------------------------------------------------------ run12: kernelbase CreateFileW
-    // JVM 的 java.io.FileInputStream (Security.loadMaster 读 conf\security\java.security 等 JDK
-    // conf 文件) 走 kernelbase CreateFileW —— 本 25H2 构建上 kernelbase 对文件打开用 direct-syscall,
-    // 完全绕过 ntdll hook, 假句柄/假盘方案对这类打开无效。方案: 托管 detour 直接挂
-    // kernelbase!CreateFileW (MinHook 原生重载, [UnmanagedCallersOnly] 回调), Z:\ 的 JDK conf
-    // 路径重写为 %TEMP%\sfmc-modules\conf\ 下的物化真实文件 (容器仍是数据源)。
 
     private unsafe delegate IntPtr D_CreateFileW(char* lpFileName, uint dwDesiredAccess, uint dwShareMode,
         void* lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
@@ -866,34 +682,22 @@ internal static partial class FakeFileSystem
             string? rest = StripZPrefix(s);
             if (rest is not null)
             {
-                // PHASE16: Z: 文件走 CreateFileW (kernelbase -> 内层 NtCreateFile 已被本 hook
-                // 抑制, 不能再依赖 ntdll 特判)。lib\modules 与 JDK conf 树均已去物化
-                // (ModulesRealPath=null, 无 conf 重写): 全部与 MC 数据树 jar 同机制 ——
-                // 放行给 kernelbase, 由内层 NtCreateFile 经 ntdll hook 以假句柄服务
-                // (jimage 打开链实测可 hook, 见 Hook_NtCreateFile 注释; PHASE12 反汇编证明
-                // kernelbase CreateFileW 零 direct syscall)。
                 string key = "";
                 bool isDir = false;
                 bool mapHit = Container.Active && Container.TryMapKey(rest, out key, out isDir) && !isDir;
-                // PHASE18: natives 虚拟区 (Z:\cache\natives\...) 同样需释放守卫, 让内层
-                // NtCreateFile hook 以虚拟假句柄服务 (否则真内核收 Z: 路径 -> 全部失败)。
                 bool nativesHit = IsVirtualPath(rest);
-                if (mapHit || nativesHit)
-                {
-                    // MC 数据树 jar 等: 放行给 kernelbase, 由内层 NtCreateFile 经 ntdll hook 服务
-                    // (run12 回归修复: 本回调内 [ThreadStatic] _suppressHooks>0 会遮蔽内层
-                    //  ntdll hook 导致真内核收 Z: 路径 -> jar 全失败 -> ClassNotFound;
-                    //  临时放开守卫后与 run10 (无 CreateFileW hook) 语义一致)。
-                    _suppressHooks--;
-                    try
-                    {
-                        return _origCreateFileW!(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
-                            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
-                    }
-                    finally { _suppressHooks++; }
-                }
+if (Container.Active || nativesHit)
+{
+    _suppressHooks--;
+    try
+    {
+        return _origCreateFileW!(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    }
+    finally { _suppressHooks++; }
+}
                 if (VerboseHooks) { Log($"[CreateFileW] Z: direct open (bypass) '{s}' rest='{rest}' mapHit={mapHit}"
-                    + (mapHit ? $" key='{key}' isDir={isDir} modules={(ModulesRealPath is null ? "NULL" : "set")}" : "")
+                    + (mapHit ? $" key='{key}' isDir={isDir}" : "")
                     + $" access=0x{dwDesiredAccess:X} flags=0x{dwFlagsAndAttributes:X} disp={dwCreationDisposition}"); }
             }
             return _origCreateFileW!(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
@@ -902,7 +706,6 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>预热期物化整个 JDK conf 树 (detour 前: JIT 安全 + 首开零延迟)。</summary>
     public static void MaterializeConfTree()
     {
         if (!Container.Active) { return; }
@@ -919,16 +722,9 @@ internal static partial class FakeFileSystem
                 else { _ = GetOrMaterializeConfFile(k); }
             }
         }
-        Console.WriteLine($"[prejit] materialized JDK conf tree ({ConfMaterialized.Count} files)");
+        Logger.Debug("Materialized JDK conf tree ({0} files)", ConfMaterialized.Count);
     }
 
-    /// <summary>
-    /// PHASE15: 删除整个 <gameDir>\cache (物化 modules + natives 提取), 幂等。
-    /// 预热期调用 (Program.PreJitWarmup 最前: 清上次崩溃残留, pre-detour 无 hook 干扰);
-    /// 退出路径调用 (McLaunch.CleanupTempArtifacts, 已 JIT 预热, post-detour 真实路径透传)。
-    /// 游戏进程仍存活时被占用文件删除失败 -> 捕获记录, 残留位于 gameDir 内 (非 %TEMP%),
-    /// 下次启动清理。
-    /// </summary>
     public static void CleanupCache()
     {
         try
@@ -936,12 +732,12 @@ internal static partial class FakeFileSystem
             if (Directory.Exists(CacheRoot))
             {
                 Directory.Delete(CacheRoot, true);
-                Console.WriteLine($"[cache] cleaned {CacheRoot}");
+                Logger.Debug("[cache] Cleaned {0}", CacheRoot);
             }
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[cache] cleanup FAILED (残留位于 gameDir 内, 下次启动清理):\n{ex}");
+            Logger.Warn("[cache] cleanup failed; leftover files remain in {0}: {1}", CacheRoot, ex);
         }
     }
 
@@ -967,7 +763,7 @@ internal static partial class FakeFileSystem
         Log($"[NtQuerySection] FAKE-IMAGE 0x{h:X} class={n} -> SBI (size=0x{off:X})");
         Log($"[NtUnmapViewOfSection] FAKE-IMAGE base=0x{h:X} VirtualFree(MEM_RELEASE)");
         Log($"[NtClose] FAKE-IMAGE section 0x{h:X} removed ({s})");
-        Log($"[jit-safety] warmed image pipeline: st=0x{h:X} base=0x{h:X} size=0x{off:X}");
+        Log($"warmed image pipeline: st=0x{h:X} base=0x{h:X} size=0x{off:X}");
         Log($"[NtMapViewOfSection] FAKE-IMAGE EXCEPTION in layout: {s}: {s}");
         // PHASE9: directory enumeration log shapes (NtQueryDirectoryFile / dir fake handles)
         Log($"[NtQueryDirectoryFile] FAKE 0x{h:X} class={n} -> {n} B ({s})");
@@ -980,7 +776,7 @@ internal static partial class FakeFileSystem
         Log($"[NtOpenFile] FAKE DIR handle=0x{h:X} '{s}' -> '{s}'");
         Log($"[NtCreateFile] FAKE DIR handle=0x{h:X} '{s}' -> '{s}'");
         bool b = false;
-        Log($"[prejit] warmup shapes: {b} {h:X} {off} {len} {n} {s}");
+        Log($"warmup shapes: {b} {h:X} {off} {len} {n} {s}");
         // PHASE18: NtWriteFile / 虚拟 natives 写区 log 形状
         Log($"[NtWriteFile] FAKE 0x{h:X} off={off} len={len} -> {len} B ({s})");
         Log($"[NtWriteFile] FAKE 0x{h:X} READ-ONLY handle denied ({s})");
@@ -989,71 +785,60 @@ internal static partial class FakeFileSystem
         Log($"[NtCreateFile] FAKE VFILE 0x{h:X} '{s}' -> 'Z:\\{s}' ({n} B, mode={s})");
         Log($"[NtCreateFile] FAKE VDIR handle=0x{h:X} '{s}' -> 'Z:\\{s}'");
         Log($"[NtCreateFile] FAKE VFILE SHARING_VIOLATION (write open while readers) '{s}' -> 'Z:\\{s}'");
-        // Phase 2: Directory.Exists + File.Exists now run inside the attribute/create hooks
-        // (directory stat support for Z:\minecraft\... data paths) -- compile their internals now.
-        bool wdir = Directory.Exists(@"C:\Windows");
-        bool wfile = File.Exists(@"C:\Windows\explorer.exe");
-        Log($"[prejit] warmup dir/file stat: dir={wdir} file={wfile}");
-        // PHASE9: warm the directory-enumeration + per-entry stat paths (run inside the new
-        // NtQueryDirectoryFile hook): EnumerateFileSystemEntries / Path.GetFileName /
-        // DirectoryInfo + FileInfo stat / FILETIME conversion / wildcard matcher.
-        foreach (string we in Directory.EnumerateFileSystemEntries(@"C:\Windows"))
-        {
-            _ = Path.GetFileName(we);
-            break;
-        }
-        var wdi = new DirectoryInfo(@"C:\Windows");
-        _ = wdi.CreationTimeUtc.ToFileTimeUtc();
-        var wfi = new FileInfo(@"C:\Windows\explorer.exe");
-        _ = wfi.Length;
-        _ = MatchesPattern("explorer.exe", "*.exe");
-        _ = MatchesPattern("explorer.exe", "explorer.exe");
-        _ = WildcardMatch("a.b.c", "a*.*");
-        Log("[prejit] warmup dir enumeration + stat + wildcard match");
+        // Ŀ¼������ + �ļ����������������� / ����������
+        //bool wdir = Directory.Exists(@"C:\Windows");
+        //bool wfile = File.Exists(@"C:\Windows\explorer.exe");
+        //Log($"warmup dir/file stat: dir={wdir} file={wfile}");
+        //// Ԥ��Ŀ¼ö�ٵ�ÿ����Ŀstat·�������µ�// NtQueryDirectoryFile�����ڲ����У���ö���ļ�ϵͳ��Ŀ / Path.FileName /
+        //// DirectoryInfo FileInfo stat / FILETIMEת�� / ͨ���ƥ������
+        //foreach (string we in Directory.EnumerateFileSystemEntries(@"C:\Windows"))
+        //{
+        //    _ = Path.GetFileName(we);
+        //    break;
+        //}
+        //var wdi = new DirectoryInfo(@"C:\Windows");
+        //_ = wdi.CreationTimeUtc.ToFileTimeUtc();
+        //var wfi = new FileInfo(@"C:\Windows\explorer.exe");
+        //_ = wfi.Length;
+        //_ = MatchesPattern("explorer.exe", "*.exe");
+        //_ = MatchesPattern("explorer.exe", "explorer.exe");
+        //_ = WildcardMatch("a.b.c", "a*.*");
+        Log("warmup dir enumeration + stat + wildcard match");
     }
 
-    /// <summary>
-    /// JIT-warm the teardown path (HookEngine.Dispose + Shutdown body) while NO detour exists.
-    /// Under MonoMod this was mandatory (any teardown JIT re-entered the compileMethod JitHook);
-    /// with MinHook.NET it is a harmless belt-and-braces warmup of Shutdown()'s own body. Program
-    /// calls this before StartNoGcRegion. NOTE: no throwaway hook here anymore — MinHook.NET has no
-    /// RemoveHook API, and a leftover throwaway in the shared HookEngine would be re-enabled by
-    /// Init's EnableHooks (stray NtYieldExecution patch); the MonoMod-era throwaway existed only to
-    /// warm Undo, which MinHook does not need.
-    /// </summary>
     public static void WarmupTeardown()
     {
         // JIT the full Shutdown() body (loop bodies, List/ConcurrentDictionary ops, ReleaseBuffer
         // call sites) on the empty state; no detours exist yet so nothing can go wrong.
         Shutdown();
-        Log("[jit-safety] warmed teardown path (Shutdown + hook disable)");
+        VirtualDirs["cache"] = 0;
+        VirtualDirs["cache\\natives"] = 0;
+        Log("warmed teardown path and restored virtual natives cache");
     }
 
     /// <summary>Undo all detours (restore ntdll stubs) before process exit to avoid shutdown-order crashes.</summary>
     public static unsafe void Shutdown()
     {
-        Log("[shutdown] disable MinHook.NET hooks ...");
+        Log("disable MinHook.NET hooks ...");
         // HookEngine.Dispose() = DisableHooks (restore every prologue; each DisableHook briefly
-        // suspends the other threads — the JVM threads are parked at this point, see Init doc) +
         // free the trampoline memory blocks. Idempotent: no-op when Init never ran (WarmupTeardown
         // calls Shutdown pre-Init -> _engineActive is false).
         if (_engineActive)
         {
             HookEngine.Dispose();
             _engineActive = false;
-            Log("[shutdown] hooks disabled, trampolines freed");
+            Log("hooks disabled, trampolines freed");
         }
         else
         {
-            Log("[shutdown] no active hooks (warmup pass)");
+            Log("no active hooks (warmup pass)");
         }
         // free any native byte caches still alive (leak hygiene). Detours are already undone, so no
         // late hook can touch these pointers. Refcounted: a buffer shared by a FakeFile + FakeSection
         // is decremented twice and freed exactly once.
-        Log($"[shutdown] release buffers (handles={FakeHandles.Count} sections={FakeSections.Count} maps={FakeMappedBases.Count})");
+        Log($"release buffers (handles={FakeHandles.Count} sections={FakeSections.Count} maps={FakeMappedBases.Count})");
         foreach (var kv in FakeHandles) { ReleaseBuffer(kv.Value.Buf); }
         foreach (var kv in FakeSections) { ReleaseBuffer(kv.Value.Buf); }
-        // PHASE18: 释放虚拟 natives 条目缓冲 (条目持 1 引用; 句柄引用已在上方释放)
         foreach (var kv in VirtualFiles) { ReleaseBuffer(kv.Value.Buf); }
         VirtualFiles.Clear();
         VirtualDirs.Clear();
@@ -1065,44 +850,29 @@ internal static partial class FakeFileSystem
         FakeHandles.Clear();
         FakeSections.Clear();
         FakeMappedBases.Clear();
-        Log("[shutdown] done");
+        Log("done");
     }
 
     // ------------------------------------------------------------------ path mapping
 
-    /// <summary>Public mirror of the hook-internal mapping, used by the verifier to compute the real path.</summary>
     public static string? ToRealPath(string zPath)
     {
         string? rest = StripZPrefix(zPath);
         return rest is null ? null : TryMap(rest);
     }
 
-    /// <summary>仅磁盘别名的解析 (跳过容器分支)。容器加载失败回退真实 JDK 用。</summary>
     public static string? ToRealDiskPath(string zPath)
     {
         string? rest = StripZPrefix(zPath);
         return rest is null ? null : TryMapDiskOnly(rest);
     }
 
-    /// <summary>TryMap 的磁盘别名部分 (容器激活时仍可用; 根 = exe 旁, 无硬编码绝对路径)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static string? TryMapDiskOnly(string rest)
     {
-        // Z:\minecraft 根 -> <exe>\Minecraft (PHASE13: minecraft 顶层 = MC 数据树根)
-        if (rest.Equals("minecraft", StringComparison.OrdinalIgnoreCase))
-        {
-            if (Directory.Exists(McDataRoot)) { return McDataRoot; }
-        }
-        else if (rest.StartsWith(@"minecraft\", StringComparison.OrdinalIgnoreCase))
-        {
-            string cm = Path.Combine(McDataRoot, rest[10..]);
-            if (File.Exists(cm) || Directory.Exists(cm)) { return cm; }
-        }
         string c1 = Path.Combine(JdkRoot, rest);
         if (File.Exists(c1) || Directory.Exists(c1)) { return c1; }
-        // Z:\openjdk\... 顶层段剥除 -> <exe>\jdk\... (PHASE13 换层; 旧 jdk-25.0.4.7-hotspot
-        // 冗余段容错被 openjdk 抽象名替代 —— openjdk 即 JDK 树根, 不再保留版本段)
-        if (rest.StartsWith(@"openjdk\", StringComparison.OrdinalIgnoreCase))
+        if (rest.StartsWith(@"runtime\", StringComparison.OrdinalIgnoreCase))
         {
             string c2 = Path.Combine(JdkRoot, rest[8..]);
             if (File.Exists(c2) || Directory.Exists(c2)) { return c2; }
@@ -1110,7 +880,6 @@ internal static partial class FakeFileSystem
         return null;
     }
 
-    /// <summary>Normalize \??\Z:\... / \\?\Z:\... / Z:\... (case-insensitive) to the tail after "Z:\".</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static string? StripZPrefix(string? name)
     {
@@ -1119,9 +888,6 @@ internal static partial class FakeFileSystem
         if (n.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)) { n = n[4..]; }
         else if (n.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) { n = n[4..]; }
         if (n.Length < 3 || (n[0] != 'Z' && n[0] != 'z') || n[1] != ':') { return null; }
-        // PHASE12: TrimEnd('\\') —— 目录路径 '\??\Z:\a\b\' 的尾反斜杠会使 TryMapKey 的
-        // 键转换 (Replace '\\'->'/') 带尾斜杠而匹配不到 entries (键无尾斜杠), 目录打开
-        // 被误判 missing (JVM Path.toRealPath 逐组件打开目录的运行时证据)。
         return n[2..].TrimStart('\\').TrimEnd('\\');
     }
 
@@ -1129,28 +895,14 @@ internal static partial class FakeFileSystem
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static string? TryMap(string rest)
     {
-        // 容器优先 (阶段 2): 尾部 zip 激活时, Z: 路径先查容器; 容器命中返回 Z: 伪路径
-        // (IsContainerReal 识别), 不存在则回退磁盘别名。Z: 根 (rest=="") 返回合成根。
         if (Container.Active)
         {
             if (rest.Length == 0) { return @"Z:\"; }
             if (Container.TryMapKey(rest, out _, out _)) { return @"Z:\" + rest; }
         }
-        // 磁盘回退 (仅无容器调试): Z:\minecraft\... -> <exe>\Minecraft\...
-        if (rest.Equals("minecraft", StringComparison.OrdinalIgnoreCase))
-        {
-            if (Directory.Exists(McDataRoot)) { return McDataRoot; }
-        }
-        else if (rest.StartsWith(@"minecraft\", StringComparison.OrdinalIgnoreCase))
-        {
-            string cm = Path.Combine(McDataRoot, rest[10..]);
-            if (File.Exists(cm) || Directory.Exists(cm)) { return cm; }
-        }
         string c1 = Path.Combine(JdkRoot, rest);
         if (File.Exists(c1) || Directory.Exists(c1)) { return c1; }
-        // Z:\openjdk\... 顶层段剥除 -> <exe>\jdk\... (PHASE13 换层; 旧 jdk-25.0.4.7-hotspot
-        // 容错被 openjdk 抽象名替代 —— openjdk 即 JDK 树根, 不再保留版本段)
-        if (rest.StartsWith(@"openjdk\", StringComparison.OrdinalIgnoreCase))
+        if (rest.StartsWith(@"runtime\", StringComparison.OrdinalIgnoreCase))
         {
             string c2 = Path.Combine(JdkRoot, rest[8..]);
             if (File.Exists(c2) || Directory.Exists(c2)) { return c2; }
@@ -1158,14 +910,12 @@ internal static partial class FakeFileSystem
         return null;
     }
 
-    /// <summary>是否为容器伪路径 (TryMap 在容器命中时返回 "Z:\&lt;rest&gt;"; 虚拟 natives 区除外)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool IsContainerReal(string real)
     {
         return Container.Active && !IsVirtualReal(real) && real.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>解析 real 路径的目录性: 虚拟 natives -> 虚拟目录表; 容器伪路径 -> 容器目录表; 磁盘 -> Directory.Exists。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool ResolveIsDir(string real)
     {
@@ -1177,13 +927,12 @@ internal static partial class FakeFileSystem
         if (IsContainerReal(real))
         {
             string rest = real[3..];
-            if (rest.Length == 0) { return true; } // Z: 根 = 容器合成目录
+            if (rest.Length == 0) { return true; }
             return Container.TryMapKey(rest, out _, out bool isDir) && isDir;
         }
         return Directory.Exists(real);
     }
 
-    /// <summary>real 路径的字节长度: 虚拟 natives -> 虚拟缓冲长度; 容器伪路径 -> 容器条目长度; 磁盘 -> FileInfo.Length。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static long ResolveLength(string real)
     {
@@ -1220,30 +969,42 @@ internal static partial class FakeFileSystem
         return new IntPtr(0x51000000u | n);
     }
 
-    // ------------------------------------------------------------------ native 桥: [UnmanagedCallersOnly] 托管回调
     //
-    // Phase 3: 这些方法经 native stub(Stub_*)的 Reverse P/Invoke 进入, 签名与 native
-    // typedef 完全一致(指针化); 内部复用原 Hook_* 业务体(out/ref 通过 *ptr 解引用透传)。
-    // - 守卫已由 native _suppressHooks 完成: stub 只在计数器 == 0 时调用回调, 回调内任何
-    //   ntdll 调用被 native 计数器兜住 -> 这里不需要再写托管入口守卫。
-    // - Hook_* 体内的托管 [ThreadStatic] _suppressHooks 仍保留(与 native 守卫并存, 无冲突,
-    //   纯托管路径的 belt-and-braces, 行为与旧版一致)。
-    // - CallConvStdcall 匹配 native NTAPI; x64 上调用约定统一, 该标注为显式契约。
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static unsafe int Managed_NtCreateFile(IntPtr* fileHandle, uint desiredAccess, OBJECT_ATTRIBUTES* objAttr,
         IO_STATUS_BLOCK* ioStatus, IntPtr allocationSize, uint fileAttributes, uint shareAccess,
         uint createDisposition, uint createOptions, IntPtr eaBuffer, uint eaLength)
     {
-        return Hook_NtCreateFile(out *fileHandle, desiredAccess, ref *objAttr, out *ioStatus, allocationSize,
-            fileAttributes, shareAccess, createDisposition, createOptions, eaBuffer, eaLength);
+        try
+        {
+            return Hook_NtCreateFile(out *fileHandle, desiredAccess, ref *objAttr, out *ioStatus, allocationSize,
+                fileAttributes, shareAccess, createDisposition, createOptions, eaBuffer, eaLength);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or SharpCompress.Common.SharpCompressException)
+        {
+            Log($"[NtCreateFile] container read failed: {ex}");
+            *fileHandle = IntPtr.Zero;
+            *ioStatus = new IO_STATUS_BLOCK { Status = new IntPtr(STATUS_UNSUCCESSFUL) };
+            return STATUS_UNSUCCESSFUL;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static unsafe int Managed_NtOpenFile(IntPtr* fileHandle, uint desiredAccess, OBJECT_ATTRIBUTES* objAttr,
         IO_STATUS_BLOCK* ioStatus, uint shareAccess, uint openOptions)
     {
-        return Hook_NtOpenFile(out *fileHandle, desiredAccess, ref *objAttr, out *ioStatus, shareAccess, openOptions);
+        try
+        {
+            return Hook_NtOpenFile(out *fileHandle, desiredAccess, ref *objAttr, out *ioStatus, shareAccess, openOptions);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or SharpCompress.Common.SharpCompressException)
+        {
+            Log($"[NtOpenFile] container read failed: {ex}");
+            *fileHandle = IntPtr.Zero;
+            *ioStatus = new IO_STATUS_BLOCK { Status = new IntPtr(STATUS_UNSUCCESSFUL) };
+            return STATUS_UNSUCCESSFUL;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
@@ -1373,7 +1134,6 @@ internal static partial class FakeFileSystem
     // ------------------------------------------------------------------ hooks
     //
     // JIT safety parts 1+2 applied uniformly: the FIRST line of every hook is the suppression
-    // passthrough (`if (_suppressHooks > 0) return Trampoline(...)` — a plain flag test + calli,
     // never triggers JIT), and the whole body runs inside a suppression scope so any managed
     // call that JIT-compiles on first use (File.ReadAllBytes, ConcurrentDictionary, Marshal.*,
     // string ops, Console/logging, P/Invoke resolution) re-enters ntdll with the flag set and
@@ -1398,31 +1158,25 @@ internal static partial class FakeFileSystem
             string? rest = StripZPrefix(name);
             if (rest is not null)
             {
-                // ---- PHASE18: natives 虚拟可写区 (Z:\cache\natives\ 子树, 内存不落盘) ----
                 if (IsVirtualPath(rest))
                 {
                     bool isDirRequest = (createOptions & FILE_DIRECTORY_FILE) != 0;
-                    return Hook_VirtualOpen(out fileHandle, out ioStatus, name, rest, desiredAccess, createDisposition, isDirRequest);
+                    int status = Hook_VirtualOpen(out fileHandle, out ioStatus, name, rest, desiredAccess, createDisposition, isDirRequest);
+                    if (rest.Equals(@"cache\natives\jnidispatch.dll", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log($"[jna-diag] NtCreateFile '{name}' access=0x{desiredAccess:X8} disposition={createDisposition} options=0x{createOptions:X8} handle=0x{fileHandle:X} status=0x{status:X8}");
+                    }
+                    return status;
                 }
-                // ---- PHASE18: 只读边界 —— 非 natives 的 Z: 路径带写访问一律拒绝 ----
                 if (HasWriteAccess(desiredAccess))
                 {
                     Log($"[NtCreateFile] Z: read-only area write access denied '{name}' access=0x{desiredAccess:X}");
                     ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
                     return STATUS_ACCESS_DENIED;
                 }
-                // ---- PHASE16: lib\modules 不再特判真实文件。jimage 打开+映射链
                 // (osSupport::openReadOnly -> CRT _open -> CreateFileW; osSupport::map_memory ->
-                // CreateFileA -> CreateFileMappingA -> MapViewOfFileEx) 全走 kernelbase API, 其内部
-                // 经 IAT 调 ntdll 导出 (PHASE12 cdb 反汇编: CreateFileInternal->_imp_NtCreateFile、
                 // CreateFileMappingW->_imp_NtCreateSection、MapViewOfFileEx->_imp_NtMapViewOfSection,
-                // 零 direct syscall; 本地 jimage.dll 反汇编确认 _imp_CreateFileA/_imp_CreateFileMappingA/
-                // _imp_MapViewOfFileEx; run12 日志实测两个 hook 均命中 lib\modules)。假句柄 +
-                // 假 section 即可服务, 与 MC 数据树 jar 同机制。----
                 string? real = TryMap(rest);
-                // PHASE9: 目录也返回假句柄(IsDir) —— JDK25 toRealPath / FindFirstFileW 的
-                // FindFirstFileExW 会打开【父目录】句柄再 NtQueryDirectoryFile 枚举; 之前目录
-                // 被拒 -> Z: 路径 toRealPath 全崩 -> vanilla pack 空 -> registry 崩溃。
                 if (real is not null)
                 {
                     bool isDir = ResolveIsDir(real);
@@ -1434,6 +1188,10 @@ internal static partial class FakeFileSystem
                         ioStatus.Status = IntPtr.Zero;
                         ioStatus.Information = new IntPtr(1);
                         fileHandle = h;
+                        if (s_imageDiagnostics && !isDir && name is not null && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Log($"[image-diag] NtCreateFile DLL '{name}' -> '{real}' handle=0x{h:X} status=0x00000000");
+                        }
                         if (isDir)
                         {
                             if (VerboseHooks) { Log($"[NtCreateFile] FAKE DIR handle=0x{h:X} '{name}' -> '{real}'"); }
@@ -1447,6 +1205,10 @@ internal static partial class FakeFileSystem
                     if (VerboseHooks) { Log($"[NtCreateFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                     ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
                     return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+                if (s_imageDiagnostics && name is not null && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log($"[image-diag] NtCreateFile DLL missing '{name}' status=0x{STATUS_OBJECT_NAME_NOT_FOUND:X8}");
                 }
                 if (VerboseHooks) { Log($"[NtCreateFile] Z: missing '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -1475,13 +1237,16 @@ internal static partial class FakeFileSystem
             string? rest = StripZPrefix(name);
             if (rest is not null)
             {
-                // ---- PHASE18: natives 虚拟可写区 (NtOpenFile 无 createDisposition, 恒 FILE_OPEN) ----
                 if (IsVirtualPath(rest))
                 {
                     bool isDirRequest = (openOptions & FILE_DIRECTORY_FILE) != 0;
-                    return Hook_VirtualOpen(out fileHandle, out ioStatus, name, rest, desiredAccess, 1 /* FILE_OPEN */, isDirRequest);
+                    int status = Hook_VirtualOpen(out fileHandle, out ioStatus, name, rest, desiredAccess, 1 /* FILE_OPEN */, isDirRequest);
+                    if (rest.Equals(@"cache\natives\jnidispatch.dll", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log($"[jna-diag] NtOpenFile '{name}' access=0x{desiredAccess:X8} options=0x{openOptions:X8} handle=0x{fileHandle:X} status=0x{status:X8}");
+                    }
+                    return status;
                 }
-                // ---- PHASE18: 只读边界 —— 非 natives 的 Z: 路径带写访问一律拒绝 ----
                 if (HasWriteAccess(desiredAccess))
                 {
                     Log($"[NtOpenFile] Z: read-only area write access denied '{name}' access=0x{desiredAccess:X}");
@@ -1489,7 +1254,6 @@ internal static partial class FakeFileSystem
                     return STATUS_ACCESS_DENIED;
                 }
                 string? real = TryMap(rest);
-                // PHASE9: 目录假句柄 (见 Hook_NtCreateFile 注释)
                 if (real is not null)
                 {
                     bool isDir = ResolveIsDir(real);
@@ -1501,6 +1265,10 @@ internal static partial class FakeFileSystem
                         ioStatus.Status = IntPtr.Zero;
                         ioStatus.Information = new IntPtr(1);
                         fileHandle = h;
+                        if (s_imageDiagnostics && !isDir && name is not null && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Log($"[image-diag] NtOpenFile DLL '{name}' -> '{real}' handle=0x{h:X} status=0x00000000");
+                        }
                         if (isDir)
                         {
                             if (VerboseHooks) { Log($"[NtOpenFile] FAKE DIR handle=0x{h:X} '{name}' -> '{real}'"); }
@@ -1511,6 +1279,10 @@ internal static partial class FakeFileSystem
                         }
                         return 0;
                     }
+                }
+                if (s_imageDiagnostics && name is not null && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log($"[image-diag] NtOpenFile DLL missing '{name}' status=0x{STATUS_OBJECT_NAME_NOT_FOUND:X8}");
                 }
                 if (VerboseHooks) { Log($"[NtOpenFile] Z: {(real is not null ? "directory" : "missing")} '{name}' -> STATUS_OBJECT_NAME_NOT_FOUND"); }
                 ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -1535,7 +1307,6 @@ internal static partial class FakeFileSystem
             {
                 if (f.AccessMode == 1)
                 {
-                    // PHASE18 读写互斥: 可写句柄收到 NtReadFile -> 不服务 (合理错误)
                     ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
                     ioStatus.Information = IntPtr.Zero;
                     Log($"[NtReadFile] FAKE 0x{fileHandle:X} WRITE-ONLY handle denied ({f.Name})");
@@ -1590,12 +1361,6 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>
-    /// PHASE18 (第 17 个钩子): NtWriteFile —— natives 虚拟写 (Z:\cache\natives 可写区)。
-    /// 只服务可写 natives 假句柄 (AccessMode==1): 写入按 ByteOffset/文件指针语义写入可变
-    /// NativeBuffer (增长 + 空洞零填充)。只读句柄/目录句柄收到写请求 -> STATUS_ACCESS_DENIED
-    /// (读写互斥, 不服务); 其余 (真实句柄) 放行 trampoline。
-    /// </summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe int Hook_NtWriteFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr buffer, uint length, IntPtr byteOffset, IntPtr key)
@@ -1611,7 +1376,6 @@ internal static partial class FakeFileSystem
             {
                 if (f.AccessMode == 0 || f.IsDir)
                 {
-                    // 只读/目录句柄收到写请求: 不服务 (合理错误; 真实内核收到假句柄只会 INVALID_HANDLE)
                     ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
                     ioStatus.Information = IntPtr.Zero;
                     Log($"[NtWriteFile] FAKE 0x{fileHandle:X} READ-ONLY handle denied ({f.Name})");
@@ -1636,7 +1400,6 @@ internal static partial class FakeFileSystem
                     length = (uint)(int.MaxValue - offset);
                     end = offset + length;
                 }
-                // 写入可变缓冲: 增长 (realloc) + 空洞零填充 (稀疏写语义, 与真实文件一致)
                 EnsureBufferCapacity(buf, (int)end);
                 if (offset > buf.Length)
                 {
@@ -1650,7 +1413,6 @@ internal static partial class FakeFileSystem
                 f.Pos = (int)end;
                 if (byteOffset != IntPtr.Zero)
                 {
-                    // keep the caller's OVERLAPPED.Offset in sync (与 NtReadFile 同契约)
                     Marshal.WriteInt32(byteOffset, 0, (int)end);
                     Marshal.WriteInt32(byteOffset, 4, (int)(end >> 32));
                 }
@@ -1664,12 +1426,6 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>
-    /// PHASE18 (第 18 个钩子): NtLockFile —— NativeLibrariesBootstrap.tryLock 契约
-    /// (FileChannelImpl.tryLock -> FileDispatcherImpl.lock0 -> LockFile -> NtLockFile)。
-    /// 虚拟 natives 假句柄: 直接授予锁 (STATUS_SUCCESS, 空操作)。单进程内无真实竞争, 跨进程
-    /// 不可见 —— 授予即正确语义; 真实句柄放行 trampoline。
-    /// </summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe int Hook_NtLockFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr byteOffset, IntPtr length, uint key, byte failImmediately, byte exclusiveLock)
@@ -1695,10 +1451,6 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>
-    /// PHASE18 (第 19 个钩子): NtUnlockFile —— FileLock.release / channel close 解锁
-    /// (UnlockFile -> NtUnlockFile)。虚拟 natives 假句柄: 空操作成功; 真实句柄放行。
-    /// </summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe int Hook_NtUnlockFile(IntPtr fileHandle, out IO_STATUS_BLOCK ioStatus,
         IntPtr byteOffset, IntPtr length, uint key)
@@ -1722,15 +1474,7 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    // ------------------------------------------------------------------ PHASE18: natives 虚拟可写区
-    // 只允许写入 Z:\cache\natives\ 子树 (内存, 不落盘); Z:\cache\ 其余与全部非 natives 路径
-    // 保持只读 (容器/磁盘语义不变)。读写互斥 (不允许边读边写):
-    //   1. 句柄级: 可写句柄 (AccessMode==1) 拒绝 NtReadFile; 只读句柄 (AccessMode==0) 拒绝 NtWriteFile。
-    //   2. 文件级: 写句柄未关闭时同文件读打开 -> STATUS_SHARING_VIOLATION (合理失败);
-    //      顺序写->闭->读 (LoadLibrary) 允许。
-    //   3. 写增长经 EnsureBufferCapacity 就地 realloc —— 互斥保证无读者共享缓冲, realloc 安全。
 
-    /// <summary>rest (Z: 剥前缀后的尾路径) 是否命中虚拟 natives 区 (Z:\cache\ 与 Z:\cache\natives\...)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool IsVirtualPath(string rest)
     {
@@ -1740,7 +1484,6 @@ internal static partial class FakeFileSystem
         return rest.StartsWith(@"cache\natives\", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>FakeFile.Real 是否为虚拟 natives 伪路径 (形如 Z:\cache 或 Z:\cache\natives\...)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool IsVirtualReal(string real)
     {
@@ -1748,40 +1491,30 @@ internal static partial class FakeFileSystem
             || real.StartsWith(@"Z:\cache\", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>desiredAccess 是否带写语义 (GENERIC_WRITE / FILE_WRITE_DATA / FILE_APPEND_DATA)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool HasWriteAccess(uint desiredAccess)
     {
         return (desiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
     }
 
-    /// <summary>
-    /// 虚拟 natives 文件/目录 open 业务体 (Hook_NtCreateFile/Hook_NtOpenFile 共用;
-    /// NtOpenFile 的 createDisposition 恒为 FILE_OPEN=1)。只服务 Z:\cache\natives\ 子树:
-    /// createDisposition (FILE_CREATE_DISPOSITION: 0=SUPERSEDE 1=OPEN 2=CREATE 3=OPEN_IF
-    /// 4=OVERWRITE 5=OVERWRITE_IF) 驱动新建/打开/截断; 目录 (Z:\cache 及 natives 子树) 支持
-    /// 创建+打开。Z:\cache\ 非 natives 区域视为不存在 (只读, 创建一律 ACCESS_DENIED)。
-    /// </summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static int Hook_VirtualOpen(out IntPtr fileHandle, out IO_STATUS_BLOCK ioStatus, string? name,
         string rest, uint desiredAccess, uint createDisposition, bool isDirRequest)
     {
         fileHandle = IntPtr.Zero;
         ioStatus = default;
-        // 可写边界: 只有 natives 子树可创建/写 (Z:\cache 根与其余区域只读)
         bool inWritable = rest.StartsWith(@"cache\natives\", StringComparison.OrdinalIgnoreCase);
         bool isFile = VirtualFiles.TryGetValue(rest, out VirtualEntry? entry);
         bool isDir = VirtualDirs.ContainsKey(rest);
 
         if (isDirRequest || (isDir && !isFile))
         {
-            // ---- 目录打开/创建 (CreateDirectoryW 链: kernelbase CreateDirectory -> NtCreateFile) ----
             switch (createDisposition)
             {
                 case 1: // FILE_OPEN
                     if (!isDir) { ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND); return STATUS_OBJECT_NAME_NOT_FOUND; }
                     break;
-                case 2: // FILE_CREATE (CreateDirectoryW): 已存在 -> COLLISION (真实语义)
+                case 2:
                     if (isDir) { ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_COLLISION); return STATUS_OBJECT_NAME_COLLISION; }
                     if (!inWritable) { ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED); return STATUS_ACCESS_DENIED; }
                     VirtualDirs.TryAdd(rest, 0);
@@ -1816,13 +1549,12 @@ internal static partial class FakeFileSystem
             return 0;
         }
 
-        // ---- 文件打开/创建 (JVM 提取链: FileOutputStream/CreateFileW -> NtCreateFile) ----
         switch (createDisposition)
         {
             case 1: // FILE_OPEN (OPEN_EXISTING)
                 if (!isFile) { ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND); return STATUS_OBJECT_NAME_NOT_FOUND; }
                 break;
-            case 2: // FILE_CREATE (CREATE_NEW): 已存在 -> COLLISION
+            case 2:
                 if (isFile) { ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_COLLISION); return STATUS_OBJECT_NAME_COLLISION; }
                 if (!inWritable) { ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED); return STATUS_ACCESS_DENIED; }
                 entry = CreateVirtualFile(rest);
@@ -1855,7 +1587,6 @@ internal static partial class FakeFileSystem
         if (entry is null) { ioStatus.Status = new IntPtr(STATUS_OBJECT_NAME_NOT_FOUND); return STATUS_OBJECT_NAME_NOT_FOUND; }
 
         bool write = HasWriteAccess(desiredAccess);
-        // 读写互斥 (文件级): 写打开要求无可读句柄; 读打开要求无可写句柄
         if (write)
         {
             if (entry.OpenReadCount > 0)
@@ -1876,7 +1607,6 @@ internal static partial class FakeFileSystem
             }
             entry.OpenReadCount++;
         }
-        // OVERWRITE / OVERWRITE_IF / SUPERSEDE: 截断 (真实语义: 只读访问做 OVERWRITE -> ACCESS_DENIED)
         if (createDisposition == 4 || createDisposition == 5 || createDisposition == 0)
         {
             if (!write)
@@ -1901,7 +1631,6 @@ internal static partial class FakeFileSystem
         return 0;
     }
 
-    /// <summary>创建虚拟 natives 文件条目 (空缓冲, 条目持 1 引用; 祖先目录自动补齐)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static VirtualEntry CreateVirtualFile(string rest)
     {
@@ -1911,7 +1640,6 @@ internal static partial class FakeFileSystem
         return entry;
     }
 
-    /// <summary>确保 rest 的全部祖先目录存在于虚拟目录表。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static void EnsureVirtualAncestors(string rest)
     {
@@ -1923,7 +1651,6 @@ internal static partial class FakeFileSystem
         }
     }
 
-    /// <summary>可写 NativeBuffer 容量保证 (NativeMemory.Realloc 就地增长; 读写互斥保证无读者共享)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe void EnsureBufferCapacity(NativeBuffer buf, int needed)
     {
@@ -1934,7 +1661,6 @@ internal static partial class FakeFileSystem
         buf.Capacity = newCap;
     }
 
-    /// <summary>设置虚拟缓冲长度: 增长时零填充扩展, 收缩仅改 Length (truncate 语义)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe void SetVirtualLength(NativeBuffer buf, int newLen)
     {
@@ -1947,7 +1673,6 @@ internal static partial class FakeFileSystem
         buf.Length = newLen;
     }
 
-    /// <summary>取或建虚拟 natives 文件条目 (pre-detour 直写 + hook 创建共用)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static VirtualEntry GetOrCreateVirtualEntry(string rest)
     {
@@ -1959,16 +1684,13 @@ internal static partial class FakeFileSystem
     }
 
     // ------------------------------------------------------------------ PHASE18: pre-detour 直写 API
-    // 在 Warmup() (detour 安装前) 直接向虚拟 natives 区写入, 不经 hook: 供 ExtractNatives 使用。
-    // 仅 Z:\cache\natives\ 子树有效; 其余路径抛 ArgumentException (只读边界)。
 
-    /// <summary>写/覆写一个虚拟 natives 文件 (整文件替换语义; pre-detour 专用, 不经 hook)。</summary>
     public static unsafe void WriteVirtualNativesFile(string zPath, byte[] data)
     {
         string? rest = StripZPrefix(zPath);
         if (rest is null || !IsVirtualPath(rest) || !rest.StartsWith(@"cache\natives\", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"WriteVirtualNativesFile: 只允许 Z:\\cache\\natives\\ 子树, got '{zPath}'");
+            throw new ArgumentException($"WriteVirtualNativesFile only accepts paths under Z:\\cache\\natives\\; got '{zPath}'");
         }
         VirtualEntry entry = GetOrCreateVirtualEntry(rest);
         EnsureBufferCapacity(entry.Buf, data.Length);
@@ -1982,13 +1704,12 @@ internal static partial class FakeFileSystem
         entry.Buf.Length = data.Length;
     }
 
-    /// <summary>确保虚拟 natives 目录存在 (含祖先; pre-detour 专用, 不经 hook)。</summary>
     public static void EnsureVirtualDir(string zPath)
     {
         string? rest = StripZPrefix(zPath);
         if (rest is null || !IsVirtualPath(rest) || !rest.StartsWith(@"cache\natives", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"EnsureVirtualDir: 只允许 Z:\\cache\\natives\\ 子树, got '{zPath}'");
+            throw new ArgumentException($"EnsureVirtualDir only accepts paths under Z:\\cache\\natives\\; got '{zPath}'");
         }
         EnsureVirtualAncestors(rest);
         VirtualDirs.TryAdd(rest, 0);
@@ -2008,15 +1729,10 @@ internal static partial class FakeFileSystem
         {
             targetHandle = IntPtr.Zero;
             // PHASE16: JDK 25 FileChannelImpl.map -> duplicateForMapping -> DuplicateHandle(fake
-            // 句柄) -> NtDuplicateObject (kernelbase IAT, cdb 反汇编确认)。假文件句柄必须可复制:
-            // 新建假句柄共享同一 NativeBuffer (AddRef), 供 map0 的 CreateFileMappingW
-            // (NtCreateSection hook) 与后续 nd.close 使用。jimage BasicImageReader 的
-            // "句柄无效" IOException 即此调用被真内核拒绝所致 (patch-module 探针实测堆栈)。
             if (sourceProcessHandle == NtCurrentProcess && targetProcessHandle == NtCurrentProcess
                 && FakeHandles.TryGetValue(sourceHandle, out FakeFile? f))
             {
                 if (f.Buf is not null) { Interlocked.Increment(ref f.Buf.RefCount); }
-                // PHASE18: 虚拟 natives 句柄复制 -> 模式与互斥计数一并传播
                 if (f.VEntry is { } dve && !f.IsDir)
                 {
                     if (f.AccessMode == 1) { dve.OpenWriteCount++; }
@@ -2035,8 +1751,6 @@ internal static partial class FakeFileSystem
                 };
                 if ((options & DUPLICATE_CLOSE_SOURCE) != 0)
                 {
-                    // DuplicateHandle 语义: CLOSE_SOURCE 关闭源句柄 —— 移除源条目并 DropRef
-                    // (副本已 AddRef 持有, 底层字节存活)。
                     FakeHandles.TryRemove(sourceHandle, out _);
                     if (f.VEntry is { } sve && !f.IsDir)
                     {
@@ -2086,6 +1800,10 @@ internal static partial class FakeFileSystem
                 // S3a data sections have REAL kernel handles -> close them.
                 int st = s.IsImage ? 0 : _origNtClose!(handle);
                 string kind = s.IsImage ? "FAKE-IMAGE section" : "FAKE section";
+                if (s_imageDiagnostics && s.IsImage)
+                {
+                    Log($"[image-diag] NtClose section=0x{handle:X} name='{s.Name}' mappedBase=0x{s.Pe?.ActualBase:X} bufferRefs={s.Buf?.RefCount} status=0x{st:X8}");
+                }
                 ReleaseBuffer(s.Buf);
                 if (VerboseHooks) { Log($"[NtClose] {kind} 0x{handle:X} removed + real close st=0x{st:X} ({s.Name})"); }
                 return 0;
@@ -2112,15 +1830,11 @@ internal static partial class FakeFileSystem
                 const int FileStandardInformation = 5;     // FILE_STANDARD_INFORMATION (24 B)
                 const int FileInternalInformation = 6;     // 8 B (index number)
                 const int FilePositionInformation = 14;    // FILE_POSITION_INFORMATION (8 B)
-                // PHASE18 勘误: FileAllInformation = 18 (104 B 固定 + 尾部名称), 此前误标为 21 ——
-                // GetFileInformationByHandle (FileKey.init/tryLock) 查 class 18 -> INVALID_INFO_CLASS
-                // -> ERROR_INVALID_PARAMETER 崩溃。21 = FileAlternateNameInformation。
                 const int FileAllInformation = 18;
                 const int FileAlternateNameInformation = 21;
                 const int FileAttributeTagInformation = 35; // 8 B
                 const int FileNameInformation = 9;         // FILE_NAME_INFORMATION (GetFinalPathNameByHandle)
                 long sz = f.Buf?.Length ?? 0;
-                // PHASE9: 目录假句柄的属性位 (FindFirstFileW 枚举结果 / GetFileInformationByHandleEx)
                 int attrs = f.IsDir ? 0x10 : 0x20; // FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE
                 switch (fileInformationClass)
                 {
@@ -2166,7 +1880,6 @@ internal static partial class FakeFileSystem
                         // FILE_ALL_INFORMATION: Basic@0(40) + Standard@40(24) + Internal@64(8) +
                         // Ea@72(4) + Access@76(4) + Position@80(8) + Mode@88(4) + Alignment@92(4) +
                         // Name@96(4 = 名称长度) + FileName@100。固定部 104 B。GetFileInformationByHandle
-                        // (FileKey.init / FileLockTable) 依赖本类。
                         for (int i = 0; i < 104; i++) { Marshal.WriteByte(fileInformation, i, 0); }
                         Marshal.WriteInt32(fileInformation, 32, attrs);             // Basic.FileAttributes
                         Marshal.WriteInt64(fileInformation, 40, sz);           // Standard.AllocationSize
@@ -2179,7 +1892,6 @@ internal static partial class FakeFileSystem
                         return 0;
                     case FileAlternateNameInformation:
                         // FILE_ALTERNATE_NAME_INFORMATION (8 B 固定 + 名称): FileNameLength@0 (u32),
-                        // FileName@8 (8.3 短名 UTF-16)。返回空短名即可 (长度 0)。
                         for (int i = 0; i < 8; i++) { Marshal.WriteByte(fileInformation, i, 0); }
                         ioStatus.Status = IntPtr.Zero;
                         ioStatus.Information = new IntPtr(8);
@@ -2192,10 +1904,6 @@ internal static partial class FakeFileSystem
                         ioStatus.Information = new IntPtr(8);
                         return 0;
                     case FileNameInformation:
-                        // PHASE18: FILE_NAME_INFORMATION —— FileNameLength@0 (u32), FileName@8
-                        // (UTF-16, 无 NULL 结尾)。GetFinalPathNameByHandleW / JDK canonicalize0
-                        // 依赖 (SystemReport getFileStore 等)。返回完整对象名
-                        // (\??\Z:\cache\natives\... -> kernelbase 剥前缀后 JDK 得 Z:\...)。
                         {
                             string fn = f.Name.Length > 0 ? f.Name : @"\??\" + f.Real;
                             int need = 8 + fn.Length * 2;
@@ -2241,7 +1949,6 @@ internal static partial class FakeFileSystem
             string? rest = StripZPrefix(name);
             if (rest is not null)
             {
-                // ---- PHASE18: 虚拟 natives 区 stat (Z:\cache\natives\... 目录/文件) ----
                 if (IsVirtualPath(rest))
                 {
                     bool vdir = VirtualDirs.ContainsKey(rest);
@@ -2261,7 +1968,6 @@ internal static partial class FakeFileSystem
                 {
                     // FILE_BASIC_INFORMATION (40 B) zero-filled; FileAttributes@36 = 0 (file) or
                     // FILE_ATTRIBUTE_DIRECTORY (Phase 2: --assetsDir etc. must stat as directories
-                    // so Files.isDirectory on Z:\minecraft\... paths returns true).
                     bool isDir = ResolveIsDir(real);
                     for (int i = 0; i < 40; i++) Marshal.WriteByte(fileInformation, i, 0);
                     if (isDir) { Marshal.WriteInt32(fileInformation, 36, 0x10); }
@@ -2290,7 +1996,6 @@ internal static partial class FakeFileSystem
             string? rest = StripZPrefix(name);
             if (rest is not null)
             {
-                // ---- PHASE18: 虚拟 natives 区 stat (FILE_NETWORK_OPEN_INFORMATION, 56 B) ----
                 if (IsVirtualPath(rest))
                 {
                     bool vdir = VirtualDirs.ContainsKey(rest);
@@ -2416,8 +2121,6 @@ internal static partial class FakeFileSystem
                 }
                 if (fileInformationClass == FileEndOfFileInformation && length >= 8)
                 {
-                    // PHASE18: FILE_END_OF_FILE_INFORMATION (8 B): EndOfFile@0 (i64) —— 截断/扩展
-                    // 文件长度 (仅可写句柄; truncate 更新 Length, 扩展零填充)。
                     if (f.Buf is null || f.AccessMode == 0)
                     {
                         ioStatus.Status = new IntPtr(STATUS_ACCESS_DENIED);
@@ -2437,9 +2140,6 @@ internal static partial class FakeFileSystem
                 if ((fileInformationClass == FileDispositionInformation && length >= 1)
                     || (fileInformationClass == FileDispositionInformationEx && length >= 4))
                 {
-                    // PHASE18: delete-on-close (Files.delete / DeleteFileW 链)。虚拟 natives 文件
-                    // 置位后于 NtClose 从虚拟表移除 (条目缓冲引用归还); 容器/磁盘假文件 (VEntry
-                    // null) 不可删 (只读语义) -> INVALID_INFO_CLASS。目录假句柄不可删。
                     if (f.IsDir || f.VEntry is null)
                     {
                         Log($"[NtSetInformationFile] FAKE 0x{fileHandle:X} class={fileInformationClass} delete denied ({f.Name})");
@@ -2468,16 +2168,6 @@ internal static partial class FakeFileSystem
 
     // ------------------------------------------------------------------ PHASE9: directory enumeration
     //
-    // 根因 (2026-08-04, PHASE9-REGISTRY): JDK 25 的 WindowsLinkSupport.getRealPath 逐路径组件调
-    // FindFirstFileW(旧 JDK 用 CreateFile+GetFinalPathNameByHandle), 而 kernelbase 的
-    // FindFirstFileExW 打开【父目录】句柄 + NtQueryDirectoryFile 按 pattern 枚举。目录打开此前被
-    // 拒(STATUS_OBJECT_NAME_NOT_FOUND, 日志 119x "[NtOpenFile] Z: directory '\??\Z:\'"), 且
-    // NtQueryDirectoryFile 未 hook -> 真实内核收到假句柄 -> Z: 路径 toRealPath 全部
-    // NoSuchFileException -> VanillaPackResourcesBuilder 用 jar: URL 打不开
-    // minecraft-client-patched jar -> vanilla pack 空 -> data/minecraft 资源全缺
-    // (TagLoader missing / RegistryDataLoader Unbound values) -> registry 加载崩溃。
-    // 修复 = 目录假句柄 (Hook_NtOpenFile/NtCreateFile) + 本钩子 (真实目录枚举 -> 写
-    // FILE_DIRECTORY_INFORMATION 族记录, FindFirstFileW/FindNextFileW 契约)。
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static int Hook_NtQueryDirectoryFile(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
@@ -2503,11 +2193,6 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>
-    /// PHASE9 (续): NtQueryDirectoryFileEx —— Win11 25H2 kernelbase 的 FindFirstFileExW 实际调用
-    /// 目标 (NtQueryDirectoryFile 仅老调用方用)。QueryFlags 的 SL_RESTART_SCAN(1)/
-    /// SL_RETURN_SINGLE_ENTRY(2) 映射回与 NtQueryDirectoryFile 相同的业务体。
-    /// </summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static int Hook_NtQueryDirectoryFileEx(IntPtr fileHandle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
         out IO_STATUS_BLOCK ioStatus, IntPtr fileInformation, uint length, int fileInformationClass,
@@ -2536,83 +2221,80 @@ internal static partial class FakeFileSystem
         finally { _suppressHooks--; }
     }
 
-    /// <summary>NtQueryDirectoryFile 业务体: 枚举真实目录 -> 按 pattern 过滤 -> 写目录信息记录。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
-    private static int ServeDirectoryQuery(FakeFile f, IntPtr fileHandle, out IO_STATUS_BLOCK ioStatus,
-        IntPtr fileInformation, uint length, int fileInformationClass, bool returnSingleEntry, IntPtr fileNamePtr, bool restartScan)
+private static int ServeDirectoryQuery(FakeFile f, IntPtr fileHandle, out IO_STATUS_BLOCK ioStatus,
+    IntPtr fileInformation, uint length, int fileInformationClass, bool returnSingleEntry, IntPtr fileNamePtr, bool restartScan)
+{
+    int hdr = fileInformationClass switch
     {
-        // 各 info class 的固定头大小 (FileName 起始偏移); 1/2/3/37/38 覆盖 FindFirstFileW 全部
-        // InfoLevel 与 JDK DirectoryStream 的 FileIdBothDirectoryInformation。
-        // FILE_INFORMATION_CLASS (phnt): 1=FileDirectoryInformation, 2=FileFullDirectoryInformation,
-        // 3=FileBothDirectoryInformation (kernelbase FindFirstFileExW 默认), 37=FileIdBothDirectoryInformation,
-        // 38=FileIdFullDirectoryInformation。
-        int hdr = fileInformationClass switch
-        {
-            1 => 64,   // FileDirectoryInformation
-            2 => 68,   // FileFullDirectoryInformation
-            3 => 94,   // FileBothDirectoryInformation
-            37 => 102, // FileIdBothDirectoryInformation
-            38 => 76,  // FileIdFullDirectoryInformation
-            _ => 0,
-        };
-        if (hdr == 0)
-        {
-            Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> INVALID_INFO_CLASS ({f.Name})");
-            ioStatus.Status = new IntPtr(STATUS_INVALID_INFO_CLASS);
-            ioStatus.Information = IntPtr.Zero;
-            return STATUS_INVALID_INFO_CLASS;
-        }
-        string? pattern = ReadUnicodeString(fileNamePtr);
-        EnsureDirEntries(f, pattern, restartScan);
-        if (f.DirIndex >= f.DirEntries!.Length)
-        {
-            if (VerboseHooks) { Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> NO_MORE_FILES ({f.Name})"); }
-            ioStatus.Status = new IntPtr(STATUS_NO_MORE_FILES);
-            ioStatus.Information = IntPtr.Zero;
-            return STATUS_NO_MORE_FILES;
-        }
-        int used = 0;
-        while (f.DirIndex < f.DirEntries.Length)
-        {
-            DirEntry e = f.DirEntries[f.DirIndex];
-            int entryLen = hdr + e.Name.Length * 2;
-            int recordSize = (entryLen + 7) & ~7; // 8 字节对齐 (NextEntryOffset 对齐契约)
-            bool more = !returnSingleEntry && f.DirIndex + 1 < f.DirEntries.Length;
-            if (used + recordSize > length)
-            {
-                if (used == 0)
-                {
-                    Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} -> BUFFER_OVERFLOW ({f.Name})");
-                    ioStatus.Status = new IntPtr(STATUS_BUFFER_OVERFLOW);
-                    ioStatus.Information = IntPtr.Zero;
-                    return STATUS_BUFFER_OVERFLOW;
-                }
-                break;
-            }
-            WriteDirRecord(fileInformation + used, in e, hdr, fileInformationClass, more ? recordSize : 0);
-            used += recordSize;
-            f.DirIndex++;
-            if (returnSingleEntry) { break; }
-        }
-        ioStatus.Status = IntPtr.Zero;
-        ioStatus.Information = new IntPtr(used);
-        if (VerboseHooks) { Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> {used} B ({f.Name})"); }
-        return 0;
+        1 => 64,
+        2 => 68,
+        3 => 94,
+        37 => 102,
+        38 => 76,
+        _ => 0,
+    };
+    if (hdr == 0)
+    {
+        Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> INVALID_INFO_CLASS ({f.Name})");
+        ioStatus.Status = new IntPtr(STATUS_INVALID_INFO_CLASS);
+        ioStatus.Information = IntPtr.Zero;
+        return STATUS_INVALID_INFO_CLASS;
     }
-
-    /// <summary>
-    /// 构建/复用目录条目缓存。restartScan=TRUE (FindFirstFileW) 或 pattern 变化时重建;
-    /// FindNextFileW (restartScan=FALSE) 继续用游标。真实目录枚举 + DOS pattern 过滤。
-    /// Z: 根 (\??\Z:\ -> JDK 根) 注入虚拟 "openjdk"/"minecraft" 顶层目录条目
-    /// (PHASE13 换层: 磁盘回退时 Z: 根枚举 = JDK 根内容 + 两个虚拟顶层)。
-    /// </summary>
+    string? pattern = ReadUnicodeString(fileNamePtr);
+    EnsureDirEntries(f, pattern, restartScan);
+    if (f.DirIndex >= f.DirEntries!.Length)
+    {
+        if (VerboseHooks) { Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> NO_MORE_FILES ({f.Name})"); }
+        ioStatus.Status = new IntPtr(STATUS_NO_MORE_FILES);
+        ioStatus.Information = IntPtr.Zero;
+        return STATUS_NO_MORE_FILES;
+    }
+    int used = 0;
+    int lastRecordOffset = -1;
+    while (f.DirIndex < f.DirEntries.Length)
+    {
+        DirEntry e = f.DirEntries[f.DirIndex];
+        int entryLen = hdr + e.Name.Length * 2;
+        int recordSize = (entryLen + 7) & ~7;
+        bool more = !returnSingleEntry && f.DirIndex + 1 < f.DirEntries.Length;
+        if (used + recordSize > length)
+        {
+            if (used == 0)
+            {
+                Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} -> BUFFER_OVERFLOW ({f.Name})");
+                ioStatus.Status = new IntPtr(STATUS_BUFFER_OVERFLOW);
+                ioStatus.Information = IntPtr.Zero;
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            break;
+        }
+        if (VerboseHooks)
+        {
+            Log($"[NtQueryDirectoryFile] entry='{e.Name}' nameBytes={e.Name.Length * 2} recSize={recordSize} hdr={hdr} class={fileInformationClass}");
+        }
+        WriteDirRecord(fileInformation + used, in e, hdr, fileInformationClass, more ? recordSize : 0);
+        lastRecordOffset = used;
+        used += recordSize;
+        f.DirIndex++;
+        if (returnSingleEntry) { break; }
+    }
+    if (lastRecordOffset >= 0)
+    {
+        Marshal.WriteInt32(fileInformation + lastRecordOffset, 0);
+    }
+    ioStatus.Status = IntPtr.Zero;
+    ioStatus.Information = new IntPtr(used);
+    if (VerboseHooks) { Log($"[NtQueryDirectoryFile] FAKE 0x{fileHandle:X} class={fileInformationClass} -> {used} B ({f.Name})"); }
+    return 0;
+}
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static void EnsureDirEntries(FakeFile f, string? pattern, bool restartScan)
     {
         string pat = pattern ?? "";
         if (!restartScan && f.DirEntries != null && f.DirPattern == pat)
         {
-            return; // 继续上次的游标 (FindNextFileW)
+            return;
         }
         try
         {
@@ -2620,7 +2302,6 @@ internal static partial class FakeFileSystem
             bool injectTops = f.IsDir && string.Equals(f.Real, JdkRoot, StringComparison.OrdinalIgnoreCase);
             if (f.IsDir)
             {
-                // ---- PHASE18: 虚拟 natives 目录枚举 (VirtualDirs/VirtualFiles 前缀匹配, 仅直接子项) ----
                 if (IsVirtualReal(f.Real))
                 {
                     string vdir = f.Real[3..];
@@ -2643,7 +2324,6 @@ internal static partial class FakeFileSystem
                         list.Add(new DirEntry(child, false, vlen, 0, 0, 0, 0));
                     }
                 }
-                // 容器分支 (阶段 2): f.Real 是 Z: 伪路径 -> 从容器目录表枚举
                 else if (IsContainerReal(f.Real))
                 {
                     string rest = f.Real[3..];
@@ -2668,16 +2348,14 @@ internal static partial class FakeFileSystem
                         catch { de = new DirEntry(n, Directory.Exists(e), 0, 0, 0, 0, 0); }
                         list.Add(de);
                     }
-                    if (injectTops)
+                    if (injectTops && MatchesPattern("runtime", pat))
                     {
-                        if (MatchesPattern("openjdk", pat)) { list.Add(new DirEntry("openjdk", true, 0, 0, 0, 0, 0)); }
-                        if (MatchesPattern("minecraft", pat)) { list.Add(new DirEntry("minecraft", true, 0, 0, 0, 0, 0)); }
+                        list.Add(new DirEntry("runtime", true, 0, 0, 0, 0, 0));
                     }
                 }
             }
             else
             {
-                // 文件句柄上的枚举 (FindFirstFileExW 的 file-retry 路径): 单条目 = 文件自身
                 string baseName = Path.GetFileName(f.Real);
                 if (MatchesPattern(baseName, pat))
                 {
@@ -2698,7 +2376,6 @@ internal static partial class FakeFileSystem
         }
     }
 
-    /// <summary>真实路径 stat -> DirEntry (FILETIME 为 UTC; 失败由调用方兜底)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static DirEntry StatEntry(string realPath, string name)
     {
@@ -2715,7 +2392,6 @@ internal static partial class FakeFileSystem
             fi.LastWriteTimeUtc.ToFileTimeUtc(), fi.LastWriteTimeUtc.ToFileTimeUtc());
     }
 
-    /// <summary>DOS pattern 匹配: 无通配符走精确比较; 有通配符走迭代匹配。大小写不敏感。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool MatchesPattern(string name, string pattern)
     {
@@ -2727,7 +2403,6 @@ internal static partial class FakeFileSystem
         return WildcardMatch(name, pattern);
     }
 
-    /// <summary>迭代式 DOS 通配符匹配 ('*' 任意序列, '?' 单字符; NTFS 大小写不敏感)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static bool WildcardMatch(string name, string pattern)
     {
@@ -2758,12 +2433,11 @@ internal static partial class FakeFileSystem
         return pi == pattern.Length;
     }
 
-    /// <summary>写一条目录信息记录 (FILE_DIRECTORY_INFORMATION 族; 头 64/68/94/76/102 B 后跟 UTF-16 名)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static void WriteDirRecord(IntPtr p, in DirEntry e, int hdr, int infoClass, int nextOffset)
     {
         for (int i = 0; i < hdr; i++) { Marshal.WriteByte(p, i, 0); }
-        Marshal.WriteInt32(p, 0, nextOffset);                 // NextEntryOffset (0 = 最后一条)
+        Marshal.WriteInt32(p, 0, nextOffset);
         Marshal.WriteInt32(p, 4, 0);                          // FileIndex
         Marshal.WriteInt64(p, 8, e.Creation);                 // CreationTime (FILETIME)
         Marshal.WriteInt64(p, 16, e.LastAccess);              // LastAccessTime
@@ -2772,7 +2446,7 @@ internal static partial class FakeFileSystem
         Marshal.WriteInt64(p, 40, e.Length);                  // EndOfFile
         Marshal.WriteInt64(p, 48, e.Length);                  // AllocationSize
         Marshal.WriteInt32(p, 56, e.IsDir ? 0x10 : 0x20);     // FileAttributes
-        Marshal.WriteInt32(p, 60, e.Name.Length * 2);         // FileNameLength (字节数)
+        Marshal.WriteInt32(p, 60, e.Name.Length * 2);
         if (infoClass == 2 || infoClass == 3 || infoClass == 37 || infoClass == 38)
         {
             Marshal.WriteInt32(p, 64, 0);                     // EaSize
@@ -2796,7 +2470,6 @@ internal static partial class FakeFileSystem
         }
     }
 
-    /// <summary>UNICODE_STRING* (Length@0, MaximumLength@2, Buffer@8) -> string? (find 的 pattern)。</summary>
     [MethodImpl(MethodImplOptions.NoOptimization)]
     private static unsafe string? ReadUnicodeString(IntPtr usPtr)
     {
@@ -2839,18 +2512,15 @@ internal static partial class FakeFileSystem
                     Interlocked.Increment(ref buf.RefCount);
                     FakeSections[h] = new FakeSection { Buf = buf, Name = f.Name, IsImage = true, Pe = pe };
                     sectionHandle = h;
+                    if (s_imageDiagnostics)
+                    {
+                        Log($"[image-diag] NtCreateSection file=0x{fileHandle:X} section=0x{h:X} name='{f.Name}' access=0x{desiredAccess:X8} protect=0x{sectionPageProtection:X8} attributes=0x{allocationAttributes:X8} preferred=0x{pe.ImageBase:X} size=0x{pe.SizeOfImage:X} entry=0x{pe.AddressOfEntryPoint:X} bufferRefs={buf.RefCount}");
+                    }
                     if (VerboseHooks) { Log($"[NtCreateSection] FAKE-IMAGE file 0x{fileHandle:X} -> fake section=0x{h:X} "
                         + $"(base=0x{pe.ImageBase:X} size=0x{pe.SizeOfImage:X} aep=0x{pe.AddressOfEntryPoint:X}, '{f.Name}')"); }
                     return 0;
                 }
                 // ---- REAL anonymous section (S3a deviation, see class doc) ----
-                // 25H2 内核契约 (run12 最小复现证据): 匿名 section 的 allocationAttributes 必须
-                // 含 SEC_IMAGE_NO_EXECUTE (0x8000000) —— kernelbase CreateFileMappingW 对无 SEC_*
-                // 标志的调用强制补该位 (反汇编证据: cmove esi, 8000000h); 缺它 (0 / SEC_COMMIT 0x800000)
-                // 内核按镜像语义拒绝 (0xC00000F4 INVALID_IMAGE_NOT_MZ)。SEC_COMMIT 需剥离
-                // (0x800000|0x8000000 组合同样被拒)。映射契约: allocationType=0 + 调用方保护
-                // (PAGE_READONLY 可; PAGE_READWRITE 一律 0xC0000022/0xC000000D) —— 假字节写入
-                // 走 VirtualProtect 临时 RW + 恢复 (Hook_NtMapViewOfSection)。
                 long maxSize = buf.Length;
                 uint effAttrs = (allocationAttributes & ~0x800000u /* SEC_COMMIT */) | SEC_IMAGE_NO_EXECUTE;
                 int st = _origNtCreateSection!(out sectionHandle, desiredAccess, objectAttributes,
@@ -2900,18 +2570,16 @@ internal static partial class FakeFileSystem
                 {
                     int st = MapImageIntoMemory(s, baseAddressPtr, viewSizePtr, sectionOffsetPtr);
                     IntPtr got = baseAddressPtr == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(baseAddressPtr, 0);
+                    if (s_imageDiagnostics)
+                    {
+                        long viewSize1 = viewSizePtr == IntPtr.Zero ? 0 : Marshal.ReadInt64(viewSizePtr);
+                        Log($"[image-diag] NtMapViewOfSection section=0x{sectionHandle:X} name='{s.Name}' process=0x{processHandle:X} requested=0x{want:X} mapped=0x{got:X} size=0x{viewSize1:X} protect=0x{win32Protect:X8} allocation=0x{allocationType:X8} status=0x{st:X8}");
+                    }
                     if (VerboseHooks) { Log($"[NtMapViewOfSection] FAKE-IMAGE section=0x{sectionHandle:X} -> st=0x{st:X} "
                         + $"want=0x{want:X} base=0x{got:X} (pe-base=0x{pe.ImageBase:X}, '{s.Name}')"); }
                     return st;
                 }
                 // Map the view PAGE_WRITECOPY (0x08) instead of the caller's protection: the
-                // section is created with SEC_IMAGE_NO_EXECUTE (25H2 W^X 加固), 其视图拒绝
-                // PAGE_READWRITE 映射 (0xC0000022/0xC000000D) 且拒绝 VirtualProtect(RW)
-                // (win32=87, run12 证据); 但 PAGE_WRITECOPY 映射可写 (私有写拷贝页, 最小复现
-                // 探测: 138MB 直映射 + 写回读 OK)。调用方 (jimage) 只读, 无感知。
-                // JVM 的 os::map_memory/jimage 以 0xFFFFFFFF 表示"映射整节" (run12 证据:
-                // reqVS=4294967295), 内核会按 INVALID_VIEW_SIZE (0xC000001F) 拒绝 ——
-                // 映射前规范化为节大小 (与整节映射语义一致, 内核成功后会写回实际大小)。
                 if (viewSizePtr != IntPtr.Zero)
                 {
                     long rawVS = Marshal.ReadInt64(viewSizePtr, 0);
@@ -2932,7 +2600,6 @@ internal static partial class FakeFileSystem
                 // the whole file -- the JVM's FileChannel.map(full or PARTIAL range) must get exactly
                 // the mapped bytes. The previous whole-file memcpy overflowed partial views and
                 // corrupted the JVM heap (AV inside NewStringUTF after the game's first partial map).
-                // WC 视图可写 -> 直接 memcpy, 无需 VirtualProtect。
                 IntPtr dataBase = baseAddressPtr == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(baseAddressPtr, 0);
                 long viewSize = viewSizePtr == IntPtr.Zero ? buf.Length : Marshal.ReadInt64(viewSizePtr, 0);
                 long secOff = sectionOffsetPtr == IntPtr.Zero ? 0 : Marshal.ReadInt64(sectionOffsetPtr, 0);
@@ -2971,7 +2638,9 @@ internal static partial class FakeFileSystem
                 if (kind == MapKindImage)
                 {
                     // S2b: fake image map -> our own VirtualAlloc region, free it directly
-                    VirtualFree(baseAddress, UIntPtr.Zero, MEM_RELEASE);
+                    bool freed = VirtualFree(baseAddress, UIntPtr.Zero, MEM_RELEASE);
+                    int error = freed ? 0 : Marshal.GetLastWin32Error();
+                    if (s_imageDiagnostics) { Log($"[image-diag] NtUnmapViewOfSection process=0x{processHandle:X} base=0x{baseAddress:X} VirtualFree={freed} win32={error}"); }
                     if (VerboseHooks) { Log($"[NtUnmapViewOfSection] FAKE-IMAGE base=0x{baseAddress:X} VirtualFree(MEM_RELEASE)"); }
                     return 0;
                 }
@@ -3006,6 +2675,7 @@ internal static partial class FakeFileSystem
         {
             if (FakeSections.TryGetValue(sectionHandle, out FakeSection? s) && s.IsImage && s.Pe is { } pe)
             {
+                if (s_imageDiagnostics) { Log($"[image-diag] NtQuerySection section=0x{sectionHandle:X} class={infoClass} length={infoLength.ToUInt64()} preferred=0x{pe.ImageBase:X} mapped=0x{pe.ActualBase:X} name='{s.Name}'"); }
                 // SECTION_INFORMATION_CLASS: 0 = SectionBasicInformation, 1 = SectionImageInformation,
                 // 2 = SectionRelocationInformation (legacy image-info alias per task spec)
                 if (infoClass == 1 || infoClass == 2)
@@ -3181,7 +2851,7 @@ internal static partial class FakeFileSystem
                 return STATUS_INVALID_IMAGE_BASE;
             }
         }
-        if (VerboseHooks) { Log($"[layout] {pe.SizeOfImage:X} {pe.SizeOfHeaders:X} want=0x{want:X} base=0x{allocBase:X} len={len}"); }
+        if (VerboseHooks) { Log($"{pe.SizeOfImage:X} {pe.SizeOfHeaders:X} want=0x{want:X} base=0x{allocBase:X} len={len}"); }
         // headers
         int hdr = (int)Math.Min(pe.SizeOfHeaders, (uint)len);
         if (hdr > 0) { Buffer.MemoryCopy(data, (void*)allocBase, pe.SizeOfImage, hdr); }
@@ -3193,7 +2863,7 @@ internal static partial class FakeFileSystem
         int n = 0;
         foreach ((int va, int vsz, int rawsz, int rawptr) in pe.Sections)
         {
-            if (VerboseHooks) { Log($"[layout] sec {n} va=0x{va:X} vsz=0x{vsz:X} rawsz=0x{rawsz:X} rawptr=0x{rawptr:X}"); }
+            if (VerboseHooks) { Log($"sec {n} va=0x{va:X} vsz=0x{vsz:X} rawsz=0x{rawsz:X} rawptr=0x{rawptr:X}"); }
             n++;
             if (va < 0 || va >= (int)pe.SizeOfImage) { continue; }
             byte* dst = (byte*)allocBase + va;
@@ -3249,7 +2919,7 @@ internal static partial class FakeFileSystem
                     }
                 }
             }
-            if (VerboseHooks) { Log($"[layout] RELOC delta=0x{relocDelta:X} base=0x{allocBase:X} (patched ImageBase + .reloc applied)"); }
+            if (VerboseHooks) { Log($"RELOC delta=0x{relocDelta:X} base=0x{allocBase:X} (patched ImageBase + .reloc applied)"); }
         }
         // Write the map results back to the loader's slots. ALL THREE are explicit null-guarded
         // writes (S2b byref workaround, see D_NtMapViewOfSection doc): sectionOffset is OPTIONAL
@@ -3265,7 +2935,7 @@ internal static partial class FakeFileSystem
         // dead MapKindData entry); the latest map kind must win so NtUnmapViewOfSection chooses
         // VirtualFree (image) over the real unmap (which returns STATUS_INVALID_ADDRESS).
         FakeMappedBases[allocBase] = MapKindImage;
-        if (VerboseHooks) { Log($"[layout] done base=0x{allocBase:X}"); }
+        if (VerboseHooks) { Log($"done base=0x{allocBase:X}"); }
         return 0;
     }
 
@@ -3310,7 +2980,7 @@ internal static partial class FakeFileSystem
         {
             if (!TryParsePe(b, out PeInfo? pe) || pe is null)
             {
-                Log($"[jit-safety] warmup image parse FAILED for {realPath}");
+                Log($"warmup image parse FAILED for {realPath}");
                 return;
             }
             var fake = new FakeSection { Buf = b, Name = "warmup", IsImage = true, Pe = pe };
@@ -3321,7 +2991,7 @@ internal static partial class FakeFileSystem
             UIntPtr viewSize = UIntPtr.Zero;
             long off = 0;
             int st = MapImageIntoMemory(fake, (IntPtr)(&baseAddr), (IntPtr)(&viewSize), (IntPtr)(&off));
-            Log($"[jit-safety] warmed image pipeline: st=0x{st:X} base=0x{baseAddr:X} size=0x{viewSize.ToUInt64():X} ({realPath})");
+            Log($"warmed image pipeline: st=0x{st:X} base=0x{baseAddr:X} size=0x{viewSize.ToUInt64():X} ({realPath})");
         // pre-JIT the StackTrace(true) diagnostic used by the layout exception catcher
         _ = new System.Diagnostics.StackTrace(true);
             if (st == 0 && baseAddr != IntPtr.Zero)
@@ -3334,7 +3004,7 @@ internal static partial class FakeFileSystem
             Marshal.FreeHGlobal(probe);
         }
         finally { ReleaseBuffer(b); }
-        Log("[jit-safety] warmed PE parse + image layout + SII fill path");
+        Log("warmed PE parse + image layout + SII fill path");
     }
 
     // ------------------------------------------------------------------ helpers
@@ -3372,8 +3042,6 @@ internal static partial class FakeFileSystem
 
     private static unsafe NativeBuffer ReadFileToNative(string realPath)
     {
-        // 容器分支 (阶段 2): Z: 伪路径 -> 从 mmap 映射内存零拷贝读入原生缓冲
-        // (NativeBuffer 语义与磁盘读一致: NativeMemory.Alloc + 引用计数, 免 LOH)。
         if (IsContainerReal(realPath))
         {
             string rest = realPath[3..];
@@ -3384,6 +3052,7 @@ internal static partial class FakeFileSystem
                 {
                     return new NativeBuffer { Data = null, Length = 0, RefCount = 1 };
                 }
+                if (len > int.MaxValue) { throw new IOException($"Container entry exceeds native buffer limit: {key} ({len} bytes)"); }
                 byte* data = (byte*)NativeMemory.Alloc((nuint)len);
                 try
                 {
@@ -3472,12 +3141,12 @@ internal static partial class FakeFileSystem
             NativeMemory.Free(dst);
         }
         ReleaseBuffer(b);
-        Log("[jit-safety] warmed native file read + span copy path");
+        Log("warmed native file read + span copy path");
     }
 
     private static void Log(string msg)
     {
-        lock (LogLock) Console.WriteLine($"[t{Environment.CurrentManagedThreadId}] {msg}");
+        Logger.Info("[hooks/t{0}] {1}", Environment.CurrentManagedThreadId, msg);
     }
 
     private static class DebugHelpers
