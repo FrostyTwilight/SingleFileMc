@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows7.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <CETCompat>false</CETCompat>
@@ -28,8 +28,7 @@
     <!-- Phase 3: native 守卫 stub 库(shared, 测试模式)拷贝到输出目录供 NativeLibrary.Load。
          PHASE11-AOT: AOT publish 时 sfmc_hooks_static.lib 静态链入 exe, 不拷贝 dll (零外部依赖);
          JIT 测试模式 (dotnet publish -p:PublishAot=false) 保持原样。 -->
-    <None Include="..\native_hooks\build\sfmc_hooks_shared.dll" Link="sfmc_hooks_shared.dll"
-          CopyToOutputDirectory="PreserveNewest" Condition="'$(PublishAot)' != 'true'" />
+    <None Include="..\native_hooks\build\sfmc_hooks_shared.dll" Link="sfmc_hooks_shared.dll" CopyToOutputDirectory="PreserveNewest" Condition="'$(PublishAot)' != 'true'" />
   </ItemGroup>
 
   <!-- PHASE11-AOT: NativeAOT 静态链接 native 守卫库 (MS 官方方式, learn.microsoft.com/
@@ -39,8 +38,13 @@
            符号由链接器从静态库解析 (运行时不再 LoadLibrary) -->
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
     <DirectPInvoke Include="__Internal" />
-    <NativeLibrary Include="..\native_hooks\build\sfmc_hooks_static.lib" />
+    <NativeLibrary Include="..\native_hooks\build-aot\Release\sfmc_hooks_static.lib" />
   </ItemGroup>
+
+  <Target Name="BuildNativeHooksForAot" BeforeTargets="LinkNative" Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' == 'win-x64'">
+    <Exec Command="cmake -S &quot;$(MSBuildProjectDirectory)\..\native_hooks&quot; -B &quot;$(MSBuildProjectDirectory)\..\native_hooks\build-aot&quot; -A x64" />
+    <Exec Command="cmake --build &quot;$(MSBuildProjectDirectory)\..\native_hooks\build-aot&quot; --config Release --target sfmc_hooks_static" />
+  </Target>
 
   <ItemGroup><!--
     <EmbeddedResource Include="Minecraft/**/*">
@@ -53,6 +57,10 @@
          tiered recompilation that could trigger JIT deep inside a hooked ntdll stack. -->
     <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation" Value="false" />
     <RuntimeHostConfigurationOption Include="System.Runtime.TieredPGO" Value="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SharpCompress" Version="0.50.12" />
   </ItemGroup>
 
 </Project>
